@@ -172,7 +172,7 @@ pub enum type AddressingMode {
 //> A `@Valid` payload on `write` is a store; `@Invalid()` is a load.
 //> The server drives `data`, valid in the same cycle `addr` is driven.
 pub socket Bus {
-    cosi addr : Word[16]
-    cosi write : Valid[Word[8]] dependson data
-    soci data : Word[8] dependson addr
+    outgoing addr  : Word[16]
+    outgoing write : Valid[Word[8]] dependson data
+    incoming data  : Word[8] dependson addr
 }

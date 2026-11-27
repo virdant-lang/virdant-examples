@@ -40,6 +40,36 @@ test-%: build/.virdant.stamp build/%.hex build/%.exp.hex
 
 test: test-s1 test-s2 test-s3 test-s4 test-s5 test-s6 test-s7
 
+# -- The virt board (`vir run`) flow --
+#
+# Programs for the virtual board link with their own per-program
+# config (asm/<name>.cfg) into a 16K ROM image -- see
+# asm/helloworld.cfg for why the code links at $F000: the 4K ROM's
+# wrapping load leaves only the image's last 4K -- and
+# tools/mkvirflash.py packs the image at flash $080000, where the
+# boot ROM reads it. (`build/<name>.bin` stays the smoke-test 64K
+# image from asm/6502.cfg; the ROM-flow artifact is .rom.)
+
+build/%.rom: asm/%.s asm/%.cfg
+	mkdir -p build
+	ca65 $< -o build/$*.o
+	ld65 -C asm/$*.cfg -o $@ build/$*.o
+
+build/%.flash: build/%.rom tools/mkvirflash.py
+	python3 tools/mkvirflash.py $< $@
+
+# Run a program on the virtual board. It ends itself through the
+# $8000 exit register (src/top.vir), so no --cycles cap is needed;
+# pass one via RUNFLAGS as a backstop, e.g.
+# `make run-helloworld RUNFLAGS=--cycles=400000`.
+RUNFLAGS ?=
+
+run-%: build/%.flash
+	vir run --flash=$< $(RUNFLAGS)
+
+hello helloworld: build/helloworld.flash
+	vir run --flash=$< $(RUNFLAGS)
+
 # -- Fomu (iCE40 UP5K) flows --
 
 # The emitted Verilog (build/*.sv) that the sim flows link; `vir build`
@@ -131,8 +161,8 @@ build/sixfiveohtwo.img: build/sixfiveohtwo.bin build/$(PROG).bin tools/mkimg.py
 clean:
 	rm -rf build models/build
 
-.PHONY: check build test fomu-sim fomu-build fomu-upload models-test clean FORCE
-.PRECIOUS: build/%.hex
+.PHONY: check build test hello helloworld fomu-sim fomu-build fomu-upload models-test clean FORCE
+.PRECIOUS: build/%.hex build/%.rom
 
 klaus: build/klaus.hex
 

@@ -104,21 +104,21 @@ pub mod Core {
 
     wire is_fetching_vector_low : Bit {
         it := (match state {
-            with @FetchVectorLow(dontcare) => true
+            with @FetchVectorLow(_) => true
             else => false
         }) && tick
     }
 
     wire is_fetching_vector_high : Bit {
         it := (match state {
-            with @FetchVectorHigh(dontcare) => true
+            with @FetchVectorHigh(_) => true
             else => false
         }) && tick
     }
 
     wire is_reading_pointer_low : Bit {
         it := (match state {
-            with @ReadPointerLow(dontcare) => true
+            with @ReadPointerLow(_) => true
             else => false
         }) && tick
     }
@@ -140,14 +140,14 @@ pub mod Core {
 
     wire is_pushing_pc_high : Bit {
         it := (match state {
-            with @PushPcHigh(dontcare) => true
+            with @PushPcHigh(_) => true
             else => false
         }) && tick
     }
 
     wire is_pushing_pc_low : Bit {
         it := (match state {
-            with @PushPcLow(dontcare) => true
+            with @PushPcLow(_) => true
             else => false
         }) && tick
     }
@@ -182,7 +182,7 @@ pub mod Core {
 
     wire is_pushing_status_interrupt : Bit {
         it := (match state {
-            with @PushStatusInterrupt(dontcare) => true
+            with @PushStatusInterrupt(_) => true
             else => false
         }) && tick
     }
@@ -210,7 +210,7 @@ pub mod Core {
     //> A JMP (ind) is completing through the pointer high byte.
     wire is_indirect_jump : Bit {
         it := (match state {
-            with @ReadPointerHigh(dontcare) => true
+            with @ReadPointerHigh(_) => true
             else => false
         }) && (match mode {
             with #Indirect => true
@@ -228,14 +228,14 @@ pub mod Core {
 
     wire is_writing_modified : Bit {
         it := (match state {
-            with @WriteModified(dontcare) => true
+            with @WriteModified(_) => true
             else => false
         }) && tick
     }
 
     wire is_accessing_memory : Bit {
         it := (match state {
-            with @Access(dontcare) => true
+            with @Access(_) => true
             else => false
         }) && tick
     }
@@ -856,11 +856,11 @@ pub mod Core {
     }
 
     mod math of alu::Alu {
-        it.a := alu_left
-        it.b := busif.data
-        it.op := alu_op
+        it.a        := alu_left
+        it.b        := busif.data
+        it.op       := alu_op
         it.carry_in := alu_carry_in
-        it.decimal := flag_d
+        it.decimal  := flag_d
     }
 
     // -- Results --
@@ -1056,9 +1056,9 @@ pub mod Core {
             with @Access(addr) => addr
             with @WriteModified(addr) => addr
             with @PushValue() => stack_push_addr
-            with @PushPcHigh(dontcare) => stack_push_addr
-            with @PushPcLow(dontcare) => stack_push_addr
-            with @PushStatusInterrupt(dontcare) => stack_push_addr
+            with @PushPcHigh(_) => stack_push_addr
+            with @PushPcLow(_) => stack_push_addr
+            with @PushStatusInterrupt(_) => stack_push_addr
             with @PullAccumulator() => stack_pull_addr
             with @PullProcessorStatus() => stack_pull_addr
             with @PullPcLow() => stack_pull_addr
@@ -1083,7 +1083,7 @@ pub mod Core {
     }
 
     client socket busif of types::Bus {
-        it.addr := bus_addr
+        it.addr  := bus_addr
         it.write := bus_write
     }
 
@@ -1402,109 +1402,109 @@ pub mod Core {
         it := match state : CpuState {
             with @FetchOpcode() =>
                 if {
-                    // Interrupt hijack: force the BRK sequence
-                    // with software = 0; PC is held so it
-                    // becomes the pushed PC; serving_nmi
-                    // selects the vector.
-                    when interrupt_pending => @PushPcHigh(false)
+                // Interrupt hijack: force the BRK sequence
+                // with software = 0; PC is held so it
+                // becomes the pushed PC; serving_nmi
+                // selects the vector.
+                when interrupt_pending => @PushPcHigh(false)
+                else =>
+                    match instruction {
+                    with #Brk => @PushPcHigh(true)
+                    with #Rti => @PullProcessorStatus()
+                    with #Pha => @PushValue()
+                    with #Php => @PushValue()
+                    with #Pla => @PullAccumulator()
+                    with #Plp => @PullProcessorStatus()
+                    with #Rts => @PullPcLow()
                     else =>
-                        match instruction {
-                            with #Brk => @PushPcHigh(true)
-                            with #Rti => @PullProcessorStatus()
-                            with #Pha => @PushValue()
-                            with #Php => @PushValue()
-                            with #Pla => @PullAccumulator()
-                            with #Plp => @PullProcessorStatus()
-                            with #Rts => @PullPcLow()
-                            else =>
-                                match mode {
-                                    with #Implied => @FetchOpcode()
-                                    with #Accumulator => @FetchOpcode()
-                                    with #Immediate => @FetchOperand()
-                                    with #ZeroPage => @FetchOperand()
-                                    with #ZeroPageX => @FetchOperand()
-                                    with #ZeroPageY => @FetchOperand()
-                                    with #IndirectX => @FetchOperand()
-                                    with #IndirectY => @FetchOperand()
-                                    with #Relative => @FetchOperand()
-                                    with #Absolute => @FetchLow()
-                                    with #AbsoluteX => @FetchLow()
-                                    with #AbsoluteY => @FetchLow()
-                                    with #Indirect => @FetchLow()
-                                }
-                        }
+                        match mode {
+                        with #Implied => @FetchOpcode()
+                        with #Accumulator => @FetchOpcode()
+                        with #Immediate => @FetchOperand()
+                        with #ZeroPage => @FetchOperand()
+                        with #ZeroPageX => @FetchOperand()
+                        with #ZeroPageY => @FetchOperand()
+                        with #IndirectX => @FetchOperand()
+                        with #IndirectY => @FetchOperand()
+                        with #Relative => @FetchOperand()
+                        with #Absolute => @FetchLow()
+                        with #AbsoluteX => @FetchLow()
+                        with #AbsoluteY => @FetchLow()
+                        with #Indirect => @FetchLow()
+                    }
                 }
+            }
             with @FetchOperand() =>
                 match mode {
-                    with #Immediate => @FetchOpcode()
-                    with #Relative => @FetchOpcode()
-                    with #ZeroPage => @Access(word(0w8, busif.data))
-                    with #ZeroPageX => @Access(word(0w8, busif.data + x))
-                    with #ZeroPageY => @Access(word(0w8, busif.data + y))
-                    with #IndirectX => @ReadPointerLow(word(0w8, busif.data + x))
-                    with #IndirectY => @ReadPointerLow(word(0w8, busif.data))
-                    else => @FetchOpcode()
-                }
+                with #Immediate => @FetchOpcode()
+                with #Relative => @FetchOpcode()
+                with #ZeroPage => @Access(word(0w8, busif.data))
+                with #ZeroPageX => @Access(word(0w8, busif.data + x))
+                with #ZeroPageY => @Access(word(0w8, busif.data + y))
+                with #IndirectX => @ReadPointerLow(word(0w8, busif.data + x))
+                with #IndirectY => @ReadPointerLow(word(0w8, busif.data))
+                else => @FetchOpcode()
+            }
             with @FetchLow() =>
                 match instruction {
-                    with #Jsr => @PushPcHigh(false)
-                    else => @FetchHigh()
-                }
+                with #Jsr => @PushPcHigh(false)
+                else => @FetchHigh()
+            }
             with @FetchHigh() =>
                 match mode {
-                    with #Absolute =>
-                        match instruction {
-                            with #Jmp => @FetchOpcode()
-                            with #Jsr => @FetchOpcode()
-                            else => @Access(word(busif.data, addr_low))
-                        }
-                    with #AbsoluteX => @Access(word(busif.data, addr_low) + zext(x))
-                    with #AbsoluteY => @Access(word(busif.data, addr_low) + zext(y))
-                    with #Indirect => @ReadPointerLow(word(busif.data, addr_low))
-                    else => @FetchOpcode()
+                with #Absolute =>
+                    match instruction {
+                    with #Jmp => @FetchOpcode()
+                    with #Jsr => @FetchOpcode()
+                    else => @Access(word(busif.data, addr_low))
                 }
-            with @Access(dontcare) =>
+                with #AbsoluteX => @Access(word(busif.data, addr_low) + zext(x))
+                with #AbsoluteY => @Access(word(busif.data, addr_low) + zext(y))
+                with #Indirect => @ReadPointerLow(word(busif.data, addr_low))
+                else => @FetchOpcode()
+            }
+            with @Access(_) =>
                 if {
-                    when is_rmw => @WriteModified(access_addr)
-                    else => @FetchOpcode()
-                }
-            with @ReadPointerLow(dontcare) =>
+                when is_rmw => @WriteModified(access_addr)
+                else => @FetchOpcode()
+            }
+            with @ReadPointerLow(_) =>
                 match mode {
-                    with #Indirect => @ReadPointerHigh(word(pointer_addr[16..8], pointer_addr[8..0] + 1w8))
-                    // Pointers for (zp,X) and (zp),Y always live in
-                    // page zero; the low-byte add wraps at 8 bits.
-                    else => @ReadPointerHigh(word(0w8, pointer_addr[8..0] + 1w8))
-                }
-            with @ReadPointerHigh(dontcare) =>
+                with #Indirect => @ReadPointerHigh(word(pointer_addr[16..8], pointer_addr[8..0] + 1w8))
+                // Pointers for (zp,X) and (zp),Y always live in
+                // page zero; the low-byte add wraps at 8 bits.
+                else => @ReadPointerHigh(word(0w8, pointer_addr[8..0] + 1w8))
+            }
+            with @ReadPointerHigh(_) =>
                 match mode {
-                    with #IndirectX => @Access(word(busif.data, addr_low))
-                    with #IndirectY => @Access(word(busif.data, addr_low) + zext(y))
-                    else => @FetchOpcode()
-                }
+                with #IndirectX => @Access(word(busif.data, addr_low))
+                with #IndirectY => @Access(word(busif.data, addr_low) + zext(y))
+                else => @FetchOpcode()
+            }
             with @PushValue() => @FetchOpcode()
             with @PushPcHigh(sw) => @PushPcLow(sw)
             with @PushPcLow(software) =>
                 // JSR continues to the operand fetch; BRK and
-                // interrupt hijacks (ir forced to $00) push the
-                // status byte next, B = 1 for BRK, 0 for a
-                // hardware interrupt.
-                match instruction {
-                    with #Jsr => @FetchHigh()
-                    else => @PushStatusInterrupt(software)
-                }
-            with @PushStatusInterrupt(dontcare) =>
+            // interrupt hijacks (ir forced to $00) push the
+            // status byte next, B = 1 for BRK, 0 for a
+            // hardware interrupt.
+            match instruction {
+                with #Jsr => @FetchHigh()
+                else => @PushStatusInterrupt(software)
+            }
+            with @PushStatusInterrupt(_) =>
                 @FetchVectorLow(interrupt_vector)
             with @PullAccumulator() => @FetchOpcode()
             with @PullProcessorStatus() =>
                 match instruction {
-                    with #Rti => @PullPcLow()
-                    else => @FetchOpcode()
-                }
+                with #Rti => @PullPcLow()
+                else => @FetchOpcode()
+            }
             with @PullPcLow() => @PullPcHigh()
             with @PullPcHigh() => @FetchOpcode()
-            with @WriteModified(dontcare) => @FetchOpcode()
+            with @WriteModified(_) => @FetchOpcode()
             with @FetchVectorLow(addr) => @FetchVectorHigh(addr + 1w16)
-            with @FetchVectorHigh(dontcare) => @FetchOpcode()
+            with @FetchVectorHigh(_) => @FetchOpcode()
         }
     }
 

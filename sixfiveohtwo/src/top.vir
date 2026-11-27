@@ -2,25 +2,768 @@
 
 import core
 import types
+import uart
+import virt
 
-//> Top-level 6502 processor.
+//> The 6502 computer for the virtual FPGA.
+pub mod Top for virt::Virt {
+    incoming clock : Clock
+
+    //> SPI flash, from which the ROM loads its image at start-up.
+    incoming spi_miso : Bit
+
+    //> UART receive data from the host.
+    incoming rx : Bit
+
+    //> Flash clock (driven by the ROM's loader).
+    outgoing spi_ck : Bit {
+        it := computer.spi_ck
+    }
+
+    //> Flash chip select (driven by the ROM's loader).
+    outgoing spi_cs : Bit {
+        it := computer.spi_cs
+    }
+
+    //> Flash controller-out data (driven by the ROM's loader).
+    outgoing spi_mosi : Bit {
+        it := computer.spi_mosi
+    }
+
+    //> UART transmit data to the host.
+    outgoing tx : Bit {
+        it := computer.tx
+    }
+
+    //> Simulation exit request: @Valid(code) once the program stores
+    //> `code` to $8000 (the exit register); the simulator exits
+    //> with that code.
+    outgoing exit : Valid[Word[8]] {
+        it := computer.exit
+    }
+
+    //> Power-on reset: holds the computer in reset for the first 15 cycles.
+    mod por of Por {
+        it.clock := clock
+    }
+
+    //> The computer
+    mod computer of Computer {
+        it.clock    := clock
+        it.reset    := por.reset
+        it.spi_miso := spi_miso
+        it.rx       := rx
+    }
+}
+
+//> Power-on reset: holds `reset` asserted for the first 15 cycles
+//> after simulation start, then releases it.
+mod Por {
+    incoming clock : Clock
+
+    //> Asserted for the first 15 cycles, then released.
+    outgoing reset : Bit {
+        it := !done
+    }
+
+    //> Counts up to its terminal value while `done` is clear.
+    reg count : Word[4] {
+        initial it <= 0w4
+        if {
+            when !done {
+                it <= it + 1w4
+            }
+        }
+    }
+
+    wire done : Bit {
+        it := count == 0xFw4
+    }
+}
+
+//> The 6502 computer: the processor, RAM, ROM, and a UART, on one
+//> bus. The memory map is documented on `BusDecode`.
 //>
-//> Attach async-read memory (or a testbench model) to the bus socket.
-pub mod Top {
+//> The memories' registered read data is valid on the second cycle
+//> of each bus transaction, matching the Core's wait-state protocol.
+//> The CPU is held in reset until the ROM has finished loading its
+//> image from SPI flash. The UART raises irq while a received byte
+//> waits unread; nmi_n idles high.
+mod Computer {
     incoming clock : Clock
     incoming reset : Bit
-    incoming irq_n : Bit
-    incoming nmi_n : Bit
 
-    //> The external memory bus.
-    client socket busif of types::Bus
+    //> Flash data input, passed through to the ROM's loader.
+    incoming spi_miso : Bit
+
+    //> UART receive data from the host.
+    incoming rx : Bit
+
+    //> UART transmit data to the host.
+    outgoing tx : Bit {
+        it := decode.tx
+    }
+
+    //> The exit register (a store to $8000): @Invalid until the
+    //> program asks to exit.
+    outgoing exit : Valid[Word[8]] {
+        it := decode.exit
+    }
+
+    //> Flash clock, driven by the ROM's loader.
+    outgoing spi_ck : Bit {
+        it := rom.spi_ck
+    }
+
+    //> Flash chip select, driven by the ROM's loader.
+    outgoing spi_cs : Bit {
+        it := rom.spi_cs
+    }
+
+    //> Flash controller-out data, driven by the ROM's loader.
+    outgoing spi_mosi : Bit {
+        it := rom.spi_mosi
+    }
 
     mod cpu of core::Core {
         it.clock := clock
-        it.reset := reset
-        it.irq_n := irq_n
-        it.nmi_n := nmi_n
+        // Held in reset until the ROM image has loaded from flash.
+        it.reset := reset || !decode.rom_ready
+        // The UART asserts irq while a received byte waits unread.
+        it.irq_n := !decode.irq
+        it.nmi_n := true
     }
 
-    cpu.busif :=: busif
+    //> The computer's bus decode, RAM, and ROM.
+    mod decode of BusDecode {
+        it.clock      := clock
+        it.rx         := rx
+        it.ram_data   := ram.data
+    }
+
+    mod ram of Ram {
+        it.clock        := clock
+        it.addr         := decode.ram_addr
+        it.write_data   := decode.write_data
+        it.write_enable := decode.write_enable
+    }
+
+    mod rom of Rom {
+        it.clock    := clock
+        it.addr     := decode.rom_addr
+        it.spi_miso := spi_miso
+    }
+
+    cpu.busif :=: decode.busif
+
+    rom.pipe :=: decode.romif
+}
+
+//> Routes the processor's bus to the RAM, the ROM, the UART
+//> device, and unmapped space.
+//>
+//> Memory map:
+//>
+//> - $0000-$7FFF - RAM (writes enabled)
+//> - $8000-$BFFF - unmapped (reads as $FF; stores ignored,
+//>   except $8000: the exit register — a store latches the byte
+//>   and virt boards end the simulation with it as the exit code)
+//> - $C000-$FFFF - ROM (read-only)
+//> - $D000-$DFFF - UART (mirrored across the page)
+//>
+//> The ROM delivers its read data over a pipe, @Invalid while its
+//> image is still loading from flash; `rom_ready` rises once loading
+//> is done.
+mod BusDecode {
+    incoming clock : Clock
+
+    //> UART receive data from the host, passed to the device.
+    incoming rx : Bit
+
+    //> The RAM's registered read data.
+    incoming ram_data : Word[8]
+
+    //> UART transmit data to the host, from the device.
+    outgoing tx : Bit {
+        it := uart.tx
+    }
+
+    //> Interrupt from the UART device: a received byte is waiting.
+    outgoing irq : Bit {
+        it := uart.irq
+    }
+
+    //> The 15-bit RAM address (bus addresses $0000-$7FFF).
+    outgoing ram_addr : Word[15] {
+        it := busif.addr[15..0]
+    }
+
+    //> The 12-bit ROM address (bus addresses $C000-$FFFF).
+    outgoing rom_addr : Word[12] {
+        it := busif.addr[12..0]
+    }
+
+    //> The byte being written (0 when reading).
+    outgoing write_data : Word[8] {
+        it := write_byte
+    }
+
+    //> A store to RAM commits this cycle.
+    outgoing write_enable : Bit {
+        it := is_write && ram_select
+    }
+
+    //> The exit register: a store to $8000 latches the written byte;
+    //> virt boards then end the simulation with it as the exit
+    //> code. Write-only: reads of $8000 stay unmapped ($FF), and
+    //> stores elsewhere in $8000-$BFFF stay ignored.
+    outgoing reg exit : Valid[Word[8]] {
+        initial it <= @Invalid()
+        it <= if {
+            when exit_store => @Valid(write_byte)
+            else => it
+        }
+    }
+
+    //> Rises once the ROM image has finished loading from flash
+    //> (registered, so it rises one cycle after the ROM's pipe data
+    //> first reads @Valid).
+    outgoing reg rom_ready : Bit {
+        it <= match romif.data {
+            with @Valid(?) => true
+            with @Invalid() => false
+        }
+    }
+
+    //> The processor's side of the bus.
+    //>
+    //> `ram_data` is listed because it arrives as an incoming port;
+    //> `uart.rdata` is not, because it is a registered submodule
+    //> output, which cuts the combinational path.
+    server socket busif of types::Bus
+        where it.data dependson ram_data, romif.data
+    {
+        it.data := read_data
+    }
+
+    //> The ROM's read-data pipe. The ROM never backpressures.
+    server socket romif of Pipe[Word[8]] {
+        it.ready := true
+    }
+
+    //> The memory-mapped UART at $D000.
+    mod uart of UartDevice {
+        it.clock      := clock
+        it.rx         := rx
+        it.select     := uart_select
+        it.reg_select := uart_reg
+        it.write      := busif.write
+    }
+
+    //> The bus address is in RAM ($0000-$7FFF).
+    wire ram_select : Bit {
+        it := busif.addr[16..14] == 0b00w2
+    }
+
+    //> The bus address is in unmapped space ($8000-$BFFF).
+    wire unmapped_select : Bit {
+        it := busif.addr[16..14] == 0b10w2
+    }
+
+    //> The bus address is in ROM ($C000-$FFFF).
+    wire rom_select : Bit {
+        it := busif.addr[16..14] == 0b11w2
+    }
+
+    //> The bus address is in the UART's page ($D000-$DFFF).
+    wire uart_select : Bit {
+        it := busif.addr[16..12] == 0b1101w4
+    }
+
+    //> The UART register select: 0 = DATA, 1 = STATUS.
+    wire uart_reg : Bit {
+        it := busif.addr[0]
+    }
+
+    //> A store to the exit register ($8000).
+    wire exit_store : Bit {
+        it := is_write && busif.addr == 0x8000w16
+    }
+
+    wire rom_read_byte : Word[8] {
+        it := match romif.data {
+            with @Valid(byte) => byte
+            with @Invalid() => 0xFFw8
+        }
+    }
+
+    wire read_data : Word[8] {
+        // The region selects are mutually exclusive; arms are
+        // checked in order.
+        it := if {
+            when uart_select => uart.rdata
+            when rom_select => rom_read_byte
+            when unmapped_select => 0xFFw8
+            else => ram_data
+        }
+    }
+
+    wire write_byte : Word[8] {
+        it := match busif.write {
+            with @Valid(byte) => byte
+            with @Invalid() => 0w8
+        }
+    }
+
+    wire is_write : Bit {
+        it := match busif.write {
+            with @Valid(?) => true
+            with @Invalid() => false
+        }
+    }
+}
+
+//> The memory-mapped UART device at $D000-$DFFF (mirrored across
+//> the page).
+//>
+//> Register map:
+//>
+//> * $D000 DATA - write: queue a byte for transmission (polled via
+//>   STATUS bit 0). Read: the oldest received byte; reading clears
+//>   STATUS bit 1. When no byte is waiting, reads return $00.
+//> * $D001 STATUS - bit 0: transmitter holding register empty (the
+//>   device can accept a byte on DATA). Bit 1: received byte
+//>   waiting. Bit 2: transmitter busy (the holding register is full
+//>   or a frame is still on the wire) — poll it to 0 to know every
+//>   byte written has fully left the wire. Other bits read 0.
+//>
+//> Both directions are double-buffered: a byte written while the
+//> sender is busy waits in a holding register, and a received byte
+//> waits in a holding register until read (a byte arriving while one
+//> is still unread overwrites it — poll before it matters).
+mod UartDevice {
+    incoming clock : Clock
+
+    //> Selected: the bus address is in the device's page.
+    incoming select : Bit
+
+    //> Register select: 0 = DATA, 1 = STATUS.
+    incoming reg_select : Bit
+
+    //> The bus write channel; a @Valid store while selected is a
+    //> register write.
+    incoming write : Valid[Word[8]]
+
+    //> UART receive data from the host.
+    incoming rx : Bit
+
+    //> Registered read data (one cycle after the address, like the
+    //> memories).
+    outgoing reg rdata : Word[8] {
+        it <= if {
+            when reg_select => status
+            else => rx_hold
+        }
+    }
+
+    //> UART transmit data to the host.
+    outgoing tx : Bit {
+        it := sender.tx
+    }
+
+    //> Interrupt: high while a received byte is waiting to be read;
+    //> clears when DATA is read.
+    outgoing irq : Bit {
+        it := rx_avail
+    }
+
+    mod sender of uart::UartSender {
+        it.clock    := clock
+        it.inp.data := send_data
+    }
+
+    // Backpressure is reported via the `ready` port instead.
+    unused sender.inp.ready
+
+    mod receiver of uart::UartReceiver {
+        it.clock := clock
+        it.rx    := rx
+    }
+
+    receiver.out.ready := true
+
+    reg tx_hold : Word[8] {
+        initial it <= 0w8
+    }
+
+    reg tx_full : Bit {
+        initial it <= false
+    }
+
+    reg rx_hold : Word[8] {
+        initial it <= 0w8
+    }
+
+    reg rx_avail : Bit {
+        initial it <= false
+    }
+
+    // -- transmit path: DATA write -> holding register -> sender --
+
+    wire is_store : Bit {
+        it := match write {
+            with @Valid(?) => true
+            with @Invalid() => false
+        }
+    }
+
+    wire store_byte : Word[8] {
+        it := match write {
+            with @Valid(byte) => byte
+            with @Invalid() => 0w8
+        }
+    }
+
+    wire is_data_store : Bit {
+        it := select && is_store && !reg_select
+    }
+
+    wire send_data : Valid[Word[8]] {
+        it := if {
+            when tx_full => @Valid(tx_hold)
+            else => @Invalid()
+        }
+    }
+
+    // -- receive path: receiver -> holding register -> DATA read --
+
+    wire recv_valid : Bit {
+        it := match receiver.out.data {
+            with @Valid(?) => true
+            with @Invalid() => false
+        }
+    }
+
+    wire recv_byte : Word[8] {
+        it := match receiver.out.data {
+            with @Valid(byte) => byte
+            with @Invalid() => 0w8
+        }
+    }
+
+    wire is_data_read : Bit {
+        it := select && !is_store && !reg_select
+    }
+
+    // -- register readback --
+
+    // STATUS: bit 2 = transmitter busy (tx_busy), bit 1 =
+    // received byte waiting (rx_avail), bit 0 = transmitter
+    // holding register empty (!tx_full); other bits 0.
+    wire status : Word[8] {
+        it := word(0b00000w5, tx_busy, rx_avail, !tx_full)
+    }
+
+    // The transmitter still owes the wire data: a byte waits in
+    // the holding register or is mid-frame in the sender.
+    wire tx_busy : Bit {
+        it := tx_full || !sender.ready
+    }
+
+    // -- double-buffer updates --
+    //
+    // Each direction's holding register and its full/available flag
+    // change together; the flag only clears when the byte is handed
+    // over (or read out) and no new byte arrives the same cycle.
+    if {
+        when is_data_store {
+            tx_hold <= store_byte
+            tx_full <= true
+        }
+        when tx_full && sender.ready {
+            tx_full <= false
+        }
+    }
+
+    if {
+        when recv_valid {
+            rx_hold <= recv_byte
+            rx_avail <= true
+        }
+        when rx_avail && is_data_read {
+            rx_avail <= false
+        }
+    }
+}
+
+//> 32K of RAM with synchronous read (the byte at `addr` in the
+//> previous cycle, matching the Core's two-cycle bus protocol) and
+//> clocked write.
+mod Ram {
+    incoming clock : Clock
+    incoming addr         : Word[15]
+    incoming write_data   : Word[8]
+    incoming write_enable : Bit
+
+    //> The byte at `addr` as of the previous clock edge.
+    outgoing reg data : Word[8] {
+        initial it <= 0w8
+        it <= mem[dyn addr]
+    }
+
+    memory mem[32768] : Word[8] {
+        if {
+            when write_enable {
+                it[dyn addr] <= write_data
+            }
+        }
+    }
+}
+
+//> The stages of the ROM's SPI flash read.
+enum type RomStage {
+    //> Shifting the $03 command and the 24-bit source address.
+    Load
+    //> Streaming image bytes into the ROM memory.
+    Data
+    //> The full 16K image is copied; the SPI bus is released.
+    Done
+}
+
+//> The 16K program ROM, loaded from SPI flash as the design starts.
+//>
+//> At power-on (no reset needed) the ROM drives the flash with SPI
+//> mode 0: the $03 (READ) command, the 24-bit source address
+//> $080000, then 16384 bytes streamed into its memory. SPI runs at
+//> half the system clock. The flash image at $080000 is the 16K ROM
+//> contents: image offset $3FFC-$3FFD is the reset vector, which the
+//> CPU fetches from $FFFC-$FFFF.
+//>
+//> Reads are served on `pipe`: @Invalid while the image is still
+//> loading, then the registered byte at `addr`. There is no
+//> backpressure.
+mod Rom {
+    incoming clock : Clock
+
+    //> The ROM address to read (bus addresses $C000-$FFFF).
+    incoming addr : Word[12]
+
+    //> Flash data input.
+    incoming spi_miso : Bit
+
+    //> Flash chip select (active-low; asserted while loading).
+    outgoing spi_cs : Bit {
+        it := loaded
+    }
+
+    //> Flash clock (half the system clock; idle low).
+    outgoing spi_ck : Bit {
+        it := spi_clk
+    }
+
+    //> Flash data output.
+    outgoing spi_mosi : Bit {
+        it := tx[7]
+    }
+
+    //> Read data from the ROM. @Invalid while the image is still
+    //> loading from flash.
+    client socket pipe of Pipe[Word[8]] {
+        it.data := pipe_data
+
+        // Reads are always accepted; the ROM never backpressures.
+        unused it.ready
+    }
+
+    // Unlike Ram's read port, this stays an internal reg: it feeds
+    // the pipe socket rather than an outgoing port.
+    //> The byte at `addr` as of the previous clock edge.
+    reg data_reg : Word[8] {
+        it <= mem[dyn addr]
+    }
+
+    memory mem[4096] : Word[8] {
+        if {
+            when data_write {
+                it[dyn load_addr[12..0]] <= assembled_byte
+            }
+        }
+    }
+
+    // -- SPI flash reader --
+
+    //> Counts off the first cycles after power-up, holding the SPI
+    //> machine off: the flash must see cs idle high before the
+    //> falling cs edge that starts the read (a flash that never sees
+    //> the edge stays deselected and never drives miso).
+    reg boot_count : Word[3] {
+        initial it <= 0w3
+        if {
+            when !boot_done {
+                it <= it + 1w3
+            }
+        }
+    }
+
+    //> The boot delay has elapsed: the read may start.
+    wire boot_done : Bit {
+        it := boot_count == 0b111w3
+    }
+
+    reg running : Bit {
+        initial it <= false
+    }
+
+    reg stage : RomStage {
+        initial it <= #Load
+    }
+
+    //> The SPI clock line: toggles every cycle while loading.
+    reg spi_clk : Bit {
+        initial it <= false
+        if {
+            when running {
+                it <= !it
+            }
+        }
+    }
+
+    //> Bits completed within the current byte (0-7).
+    reg bitcnt : Word[3] {
+        initial it <= 0w3
+        if {
+            when rising if {
+                when byte_complete {
+                    it <= 0w3
+                }
+                else {
+                    it <= it + 1w3
+                }
+            }
+        }
+    }
+
+    //> Pre-data bytes sent (0 = command, 1-3 = address).
+    reg byte_idx : Word[2] {
+        initial it <= 0w2
+    }
+
+    //> ROM bytes copied so far.
+    reg load_addr : Word[14] {
+        initial it <= 0w14
+        if {
+            when data_write {
+                it <= it + 1w14
+            }
+        }
+    }
+
+    //> Transmit shift register (MSB first); starts with the $03
+    //> (READ) command.
+    reg tx : Word[8] {
+        initial it <= 0x03w8
+    }
+
+    //> Receive shift register (samples spi_miso at each rising edge).
+    reg rx : Word[8] {
+        initial it <= 0w8
+        if {
+            when rising {
+                it <= word(it[7..0], spi_miso)
+            }
+        }
+    }
+
+    //> Load-stage operand byte completed: advance stage to Data.
+    wire stage_to_data : Bit {
+        it := load_byte_complete && byte_idx == 3w2
+    }
+
+    //> A rising spi_ck edge happens at the end of this cycle: the
+    //> flash samples spi_mosi, and this module samples spi_miso.
+    wire rising : Bit {
+        it := running && !spi_clk
+    }
+
+    //> A falling spi_ck edge happens at the end of this cycle: the
+    //> flash presents the next spi_miso bit, and the next spi_mosi
+    //> bit is set.
+    wire falling : Bit {
+        it := running && spi_clk
+    }
+
+    //> The eighth bit of the current byte completes at this edge.
+    wire byte_complete : Bit {
+        it := rising && bitcnt == 7w3
+    }
+
+    //> An image byte commits to memory at this edge.
+    wire data_write : Bit {
+        it := byte_complete && stage == #Data
+    }
+
+    //> The final image byte commits at this edge; loading finishes.
+    wire load_complete : Bit {
+        it := data_write && load_addr == 0x3FFFw14
+    }
+
+    //> A command/address byte finished transmitting during Load.
+    wire load_byte_complete : Bit {
+        it := byte_complete && stage == #Load
+    }
+
+    //> The next command/address byte to transmit.
+    //>
+    //> The 24-bit source address $080000 shifts out MSB-first as the
+    //> bytes $08, $00, $00 (the first byte carries A[23:16] = $08;
+    //> sending $80 instead would address 8 MiB, past the 4 MiB part).
+    wire tx_next : Word[8] {
+        it := match byte_idx {
+            with 0w2 => 0x08w8
+            else => 0x00w8
+        }
+    }
+
+    //> The byte currently being assembled; complete at the write edge.
+    wire assembled_byte : Word[8] {
+        it := word(rx[7..0], spi_miso)
+    }
+
+    wire loaded : Bit {
+        it := !running
+    }
+
+    wire pipe_data : Valid[Word[8]] {
+        it := if {
+            when loaded => @Valid(data_reg)
+            else => @Invalid()
+        }
+    }
+
+    // -- state transitions --
+    //
+    // Registers that change together under one condition share an
+    // arm; anything unmentioned holds.
+    if {
+        when stage_to_data {
+            stage <= #Data
+        }
+        when load_complete {
+            running <= false
+            stage <= #Done
+        }
+        when stage == #Load && boot_done {
+            running <= true
+        }
+    }
+
+    if {
+        when load_byte_complete {
+            byte_idx <= byte_idx + 1w2
+            tx <= tx_next
+        }
+        when falling && bitcnt != 0w3 {
+            tx <= word(tx[7..0], 0w1)
+        }
+    }
 }
