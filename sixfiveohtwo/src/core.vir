@@ -132,28 +132,18 @@ pub mod Core {
     // its own driver block above.
     if {
         when reset {
-            nmi_prev <= true
             a <= 0w8
             x <= 0w8
             y <= 0w8
-            sp <= 0xFDw8
             addr_low <= 0w8
             operand_latch <= 0w8
             ir <= 0w8
             pc <= 0w16
-            nmi_pending <= false
-            flag_n <= false
-            flag_z <= false
-            flag_c <= false
-            flag_v <= false
-            flag_d <= false
-            flag_i <= true
             state <= @FetchVector(#Reset, 0xFFFCw16, #Low)
             decode_opcode := ir
             bus_write := @Invalid()
         }
         when tick {
-            nmi_prev <= nmi_n
             // The transition table: one exhaustive match state drives
             // every register and wire keyed on the bus phase, including
             // the next state. Flag updates are consolidated into the
@@ -164,16 +154,16 @@ pub mod Core {
                 with @FetchOpcode() {
                     decode_opcode := busif.data
                     if {
-                        when interrupt_pending {
+                        when interrupts.interrupt_pending {
                             // Hijack: force the BRK opcode so the push
                             // sequence runs; the pushed B flag and vector
                             // come from the real interrupt kind.
                             ir <= 0w8
-                            state <= @PushPc(mux(nmi_pending, #Nmi, #Irq), #High)
+                            state <= @PushPc(mux(interrupts.nmi_pending, #Nmi, #Irq), #High)
                         }
                         else {
                             ir <= busif.data
-                            state <= match instruction {
+                            state <= match decoder.instruction {
                                 with #Brk => @PushPc(#Brk, #High)
                                 with #Rti => @PullProcessorStatus()
                                 with #Pha => @PushValue()
@@ -181,7 +171,7 @@ pub mod Core {
                                 with #Pla => @PullAccumulator()
                                 with #Plp => @PullProcessorStatus()
                                 with #Rts => @PullPc(#Low)
-                                else match mode {
+                                else match decoder.mode {
                                     with #Implied => @FetchOpcode()
                                     with #Accumulator => @FetchOpcode()
                                     with #Immediate => @FetchOperand()
@@ -203,14 +193,14 @@ pub mod Core {
                         // BRK consumes its padding byte. This fires even
                         // under a hijack: the pushed return address then
                         // skips the padding byte, as on the real 6502.
-                        when instruction == #Brk {
+                        when decoder.instruction == #Brk {
                             pc <= pc + 2w16
                         }
                         // The hijack (interrupt_pending with a non-BRK
                         // opcode on the bus) holds PC deliberately: it
                         // becomes the pushed return address and the
                         // instruction re-executes after RTI.
-                        when !interrupt_pending {
+                        when !interrupts.interrupt_pending {
                             pc <= pc + 1w16
                         }
                     }
@@ -219,14 +209,14 @@ pub mod Core {
                 with @FetchOperand() {
                     decode_opcode := ir
                     if {
-                        when mode == #Relative && branch_taken {
+                        when decoder.mode == #Relative && branch_taken {
                             pc <= pc + 1w16 + sext(busif.data)
                         }
                         else {
                             pc <= pc + 1w16
                         }
                     }
-                    state <= match mode {
+                    state <= match decoder.mode {
                         with #Immediate => @FetchOpcode()
                         with #Relative => @FetchOpcode()
                         with #ZeroPage => @Access(word(0w8, busif.data))
@@ -244,7 +234,7 @@ pub mod Core {
                         with #Low {
                             addr_low <= busif.data
                             pc <= pc + 1w16
-                            state <= match instruction {
+                            state <= match decoder.instruction {
                                 // JSR never reaches the status push, so
                                 // its kind is a dontcare.
                                 with #Jsr => @PushPc(#Brk, #High)
@@ -252,14 +242,14 @@ pub mod Core {
                             }
                         }
                         with #High {
-                            match mode {
+                            match decoder.mode {
                                 // JMP/JSR consume the high byte as the
                                 // jump target; every other #Absolute
                                 // access reads through it. (JSR itself
                                 // never reaches this phase — it pushes
                                 // between the two halves — but the arm
                                 // keeps the decoded mode honest.)
-                                with #Absolute match instruction {
+                                with #Absolute match decoder.instruction {
                                     with #Jmp {
                                         pc <= word(busif.data, addr_low)
                                         state <= @FetchOpcode()
@@ -275,7 +265,7 @@ pub mod Core {
                                 }
                                 else {
                                     pc <= pc + 1w16
-                                    state <= match mode {
+                                    state <= match decoder.mode {
                                         with #AbsoluteX => @Access(word(busif.data, addr_low) + zext(x))
                                         with #AbsoluteY => @Access(word(busif.data, addr_low) + zext(y))
                                         with #Indirect => @ReadPointer(word(busif.data, addr_low), #Low)
@@ -306,7 +296,7 @@ pub mod Core {
                     match phase {
                         with #Low {
                             addr_low <= busif.data
-                            state <= match mode {
+                            state <= match decoder.mode {
                                 with #Indirect => @ReadPointer(word(addr[16..8], addr[8..0] + 1w8), #High)
                                 // Pointers for (zp,X) and (zp),Y always
                                 // live in page zero; the low-byte add
@@ -316,11 +306,11 @@ pub mod Core {
                         }
                         with #High {
                             if {
-                                when mode == #Indirect {
+                                when decoder.mode == #Indirect {
                                     pc <= word(busif.data, addr_low)
                                 }
                             }
-                            state <= match mode {
+                            state <= match decoder.mode {
                                 with #IndirectX => @Access(word(busif.data, addr_low))
                                 with #IndirectY => @Access(word(busif.data, addr_low) + zext(y))
                                 else => @FetchOpcode()
@@ -332,7 +322,7 @@ pub mod Core {
                 with @Access(addr) {
                     decode_opcode := ir
                     if {
-                        when is_rmw {
+                        when opinfo.is_rmw {
                             operand_latch <= busif.data
                             state <= @WriteBack(addr)
                         }
@@ -364,7 +354,7 @@ pub mod Core {
                             // kind is never consumed); BRK and interrupt
                             // hijacks (ir forced to $00) push the status
                             // byte next.
-                            state <= match instruction {
+                            state <= match decoder.instruction {
                                 with #Jsr => @FetchAddr(#High)
                                 else => @PushStatusInterrupt(kind)
                             }
@@ -375,7 +365,7 @@ pub mod Core {
                 with @PushStatusInterrupt(kind) {
                     decode_opcode := ir
                     state <= @FetchVector(kind, interrupt_vector, #Low)
-                    bus_write := @Valid(interrupt_status)
+                    bus_write := @Valid(flags.interrupt_status)
                 }
                 with @PullAccumulator() {
                     decode_opcode := ir
@@ -384,7 +374,7 @@ pub mod Core {
                 }
                 with @PullProcessorStatus() {
                     decode_opcode := ir
-                    state <= match instruction {
+                    state <= match decoder.instruction {
                         with #Rti => @PullPc(#Low)
                         else => @FetchOpcode()
                     }
@@ -401,7 +391,7 @@ pub mod Core {
                             // RTS resumes after the pushed return-1
                             // (hence +1); RTI resumes at the exact
                             // pushed PC.
-                            pc <= match instruction {
+                            pc <= match decoder.instruction {
                                 with #Rts => word(busif.data, addr_low) + 1w16
                                 else => word(busif.data, addr_low)
                             }
@@ -412,89 +402,8 @@ pub mod Core {
                 }
             }
 
-            // Flag updates keyed on the state: the explicit arms own
-            // their states outright, and the else arm covers every
-            // state that consumes an operand or writes a register.
-            match state {
-                with @FetchOpcode() {
-                    match instruction {
-                        with #Sec {
-                            flag_c <= true
-                        }
-                        with #Clc {
-                            flag_c <= false
-                        }
-                        with #Sei {
-                            flag_i <= true
-                        }
-                        with #Cli {
-                            flag_i <= false
-                        }
-                        with #Sed {
-                            flag_d <= true
-                        }
-                        with #Cld {
-                            flag_d <= false
-                        }
-                        with #Clv {
-                            flag_v <= false
-                        }
-                        else if {
-                            when mode == #Accumulator && is_shift {
-                                flag_c <= shift_carry
-                            }
-                        }
-                    }
-                    if {
-                        when nz_write {
-                            flag_n <= nz_value[7]
-                            flag_z <= nz_value == 0w8
-                        }
-                    }
-                }
-                with @PullProcessorStatus() {
-                    flag_n <= busif.data[7]
-                    flag_z <= busif.data[1]
-                    flag_c <= busif.data[0]
-                    flag_v <= busif.data[6]
-                    flag_d <= busif.data[3]
-                    flag_i <= busif.data[2]
-                }
-                with @PushStatusInterrupt(?) {
-                    // The interrupt takes effect: I sets.
-                    flag_i <= true
-                }
-                else if {
-                    when instruction == #Bit && (immediate_operand || memory_operand) {
-                        flag_n <= busif.data[7]
-                        flag_z <= (a & busif.data) == 0w8
-                        flag_v <= busif.data[6]
-                    }
-                    when alu_operand {
-                        flag_n <= math.negative
-                        flag_z <= math.nz_source == 0w8
-                        if {
-                            when alu_op == #Adc || alu_op == #Sbc {
-                                flag_c <= math.carry
-                                if {
-                                    when alu_v_operand {
-                                        flag_v <= math.overflow
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    when nz_write {
-                        flag_n <= nz_value[7]
-                        flag_z <= nz_value == 0w8
-                        if {
-                            when is_writing_modified && is_shift {
-                                flag_c <= shift_carry
-                            }
-                        }
-                    }
-                }
-            }
+            // Flag updates are owned by the Flags mod, which runs its
+            // own state-keyed match on the data cycle.
             // Register writes: one Valid[WriteReg] wire selects the
             // register (if any) updated this cycle; each arm performs
             // its own register's write.
@@ -511,58 +420,16 @@ pub mod Core {
                     }
                 }
             }
-            // Stack pointer: every push decrements, every pull
-            // increments, and TXS copies X. Hoisted out of the
-            // transition arms so this is the one driver of sp on the
-            // data cycle; TXS keeps its FetchOpcode guard because the
-            // two cases never coincide.
-            if {
-                when state == @FetchOpcode() && instruction == #Txs {
-                    sp <= x
-                }
-                else match stack_action {
-                    with @Valid(action) match action {
-                        with #Push {
-                            sp <= sp - 1w8
-                        }
-                        with #Pull {
-                            sp <= sp + 1w8
-                        }
-                    }
-                }
-            }
-            // An NMI edge latches pending on either bus phase; a
-            // simultaneous hijack take (set) beats the clear, so the
-            // set arm stays first. The clear is the old nmi_take wire,
-            // inlined: a hijacked opcode fetch with a pending NMI
-            // consumes it. (It cannot move into the @FetchOpcode()
-            // transition arm: that would make it a second standalone
-            // driver, ahead of the set, and a new edge arriving on the
-            // hijack cycle would be lost.)
-            if {
-                when nmi_edge {
-                    nmi_pending <= true
-                }
-                when state == @FetchOpcode() {
-                    if {
-                        when nmi_pending {
-                            nmi_pending <= false
-                        }
-                    }
-                }
-            }
+            // Stack pointer is owned by the Stack mod: every push
+            // decrements, every pull increments, and TXS copies X.
             // Two-cycle bus: hold the registers on the wait cycle,
-            // dispatch on the data cycle (tick = 1).
+            // dispatch on the data cycle (tick = 1). NMI edge
+            // detection and pending/clear are owned by the Interrupts
+            // mod, which runs on every clock edge.
         }
         else {
-            nmi_prev <= nmi_n
             decode_opcode := ir
             bus_write := @Invalid()
-            if {
-                when nmi_edge {
-                    nmi_pending <= true
-                }
-            }
         }
     }
 
@@ -578,15 +445,14 @@ pub mod Core {
 
     // -- Interrupts --
 
-    //> An NMI edge is pending (falling edge on nmi_n: low now, high
-    //> the previous cycle).
-    wire nmi_edge : Bit {
-        it := !nmi_n && nmi_prev
-    }
-
     //> The CPU should service an interrupt at the opcode-fetch edge.
-    wire interrupt_pending : Bit {
-        it := nmi_pending || (!irq_n && !flag_i)
+    mod interrupts of Interrupts {
+        it.clock   := clock
+        it.reset   := reset
+        it.nmi_n   := nmi_n
+        it.irq_n   := irq_n
+        it.irq_enabled := !flags.flag_i
+        it.fetch_opcode_cycle := tick && state == @FetchOpcode()
     }
 
     //> The vector address for the interrupt kind being serviced.
@@ -602,14 +468,14 @@ pub mod Core {
 
     // -- Stack --
 
-    //> Push address: $0100 + SP.
-    wire stack_push_addr : Word[16] {
-        it := word(0x01w8, sp)
-    }
-
-    //> Pull address: $0100 + SP + 1.
-    wire stack_pull_addr : Word[16] {
-        it := word(0x01w8, sp + 1w8)
+    mod stack of Stack {
+        it.clock   := clock
+        it.reset   := reset
+        it.tick    := tick
+        it.txs     := decoder.instruction == #Txs
+        it.is_push := stack_action == @Valid(#Push)
+        it.is_pull := stack_action == @Valid(#Pull)
+        it.x       := x
     }
 
     //> The stack operation of the current cycle, if any.
@@ -625,24 +491,44 @@ pub mod Core {
         }
     }
 
-    //> The status byte as pushed by PHP (B=1, bit5=1).
-    wire status_byte : Word[8] {
-        it := word(flag_n, flag_v, true, true, flag_d, flag_i, flag_z, flag_c)
-    }
-
-    //> The status byte pushed by an interrupt or BRK (B = BRK).
-    wire interrupt_status : Word[8] {
-        it := match state {
-            with @PushStatusInterrupt(kind) => word(flag_n, flag_v, true, kind == #Brk, flag_d, flag_i, flag_z, flag_c)
-            else => dontcare
+    mod flags of Flags {
+        it.clock   := clock
+        it.reset   := reset
+        it.tick    := tick
+        it.is_fetch_opcode := state == @FetchOpcode()
+        it.is_pull_status  := state == @PullProcessorStatus()
+        it.is_push_status  := match state {
+            with @PushStatusInterrupt(?) => true
+            else => false
         }
+        it.brk := match state {
+            with @PushStatusInterrupt(kind) => kind == #Brk
+            else => false
+        }
+        it.instruction := decoder.instruction
+        it.mode        := decoder.mode
+        it.a           := a
+        it.bus_data    := busif.data
+        it.nz_write    := nz_write
+        it.nz_value    := nz_value
+        it.alu_operand := alu_operand
+        it.alu_v_operand := opinfo.alu_v_operand
+        it.alu_op      := opinfo.alu_op
+        it.math_negative := math.negative
+        it.math_zero     := math.nz_source == 0w8
+        it.math_carry    := math.carry
+        it.math_overflow := math.overflow
+        it.shift_carry := shifts.carry_out
+        it.is_writing_modified := is_writing_modified
+        it.is_shift      := opinfo.is_shift
+        it.bit_operand   := decoder.instruction == #Bit && (immediate_operand || memory_operand)
     }
 
     //> The value pushed by PHA/PHP.
     wire push_value : Word[8] {
-        it := match instruction {
+        it := match decoder.instruction {
             with #Pha => a
-            with #Php => status_byte
+            with #Php => flags.status_byte
             else => dontcare
         }
     }
@@ -654,69 +540,39 @@ pub mod Core {
     wire decode_opcode : Word[8]
 
     // One opcode table decodes both the instruction and its
-    // addressing mode: each arm drives both wires together, so the
+    // addressing mode: each arm drives both outputs together, so the
     // two can never drift out of sync.
-    wire instruction : types::Instruction
-    wire mode : types::AddressingMode
-
     mod decoder of decode::Decoder {
         it.decode_opcode := decode_opcode
-        instruction := it.instruction
-        mode := it.mode
     }
 
 
     // -- Execution gating --
 
-    //> The current instruction consumes an operand from memory.
-    //> How the current instruction consumes its operand byte.
-    wire operand_class : OperandClass {
-        it := match instruction {
-            with #Lda => #Load
-            with #Ldx => #Load
-            with #Ldy => #Load
-            with #Ora => #Alu
-            with #And => #Alu
-            with #Eor => #Alu
-            with #Adc => #Alu
-            with #Sbc => #Alu
-            with #Cmp => #Compare
-            with #Cpx => #Compare
-            with #Cpy => #Compare
-            with #Bit => #Bit
-            else => #None
-        }
-    }
-
-    //> The current instruction consumes an operand byte.
-    wire reads_operand : Bit {
-        it := operand_class != #None
-    }
-
     //> The branch instruction would transfer control.
     wire branch_taken : Bit {
-        it := match instruction {
-            with #Bpl => !flag_n
-            with #Bmi => flag_n
-            with #Bvc => !flag_v
-            with #Bvs => flag_v
-            with #Bcc => !flag_c
-            with #Bcs => flag_c
-            with #Bne => !flag_z
-            with #Beq => flag_z
+        it := match decoder.instruction {
+            with #Bpl => !flags.flag_n
+            with #Bmi => flags.flag_n
+            with #Bvc => !flags.flag_v
+            with #Bvs => flags.flag_v
+            with #Bcc => !flags.flag_c
+            with #Bcs => flags.flag_c
+            with #Bne => !flags.flag_z
+            with #Beq => flags.flag_z
             else => false
         }
     }
 
     //> An immediate-mode operand is being consumed this cycle.
     wire immediate_operand : Bit {
-        it := state == @FetchOperand() && mode == #Immediate
+        it := state == @FetchOperand() && decoder.mode == #Immediate
     }
 
     //> A memory operand is being consumed this cycle.
     wire memory_operand : Bit {
         it := match state {
-            with @Access(?) => reads_operand
+            with @Access(?) => opinfo.reads_operand
             else => false
         }
     }
@@ -726,80 +582,31 @@ pub mod Core {
     //> An ALU instruction (arithmetic or compare) consumes its operand
     //> this cycle.
     wire alu_operand : Bit {
-        it := (immediate_operand || memory_operand) && (operand_class == #Alu || operand_class == #Compare)
-    }
-
-    //> An instruction updating overflow from the ALU this cycle. The
-    //> instruction list stays explicit: the compares also map to
-    //> alu_op #Sbc but must not update V.
-    wire alu_v_operand : Bit {
-        it := match instruction {
-            with #Adc => alu_operand
-            with #Sbc => alu_operand
-            else => false
-        }
+        it := (immediate_operand || memory_operand) && (opinfo.operand_class == #Alu || opinfo.operand_class == #Compare)
     }
 
     //> Left operand: accumulator, or X/Y for the compares.
     wire alu_left : Word[8] {
-        it := match instruction {
+        it := match decoder.instruction {
             with #Cpx => x
             with #Cpy => y
             else => a
         }
     }
 
-    //> ALU operation for the current instruction.
-    wire alu_op : types::AluOp {
-        it := match instruction {
-            with #Ora => #Or
-            with #And => #And
-            with #Eor => #Xor
-            with #Adc => #Adc
-            with #Sbc => #Sbc
-            with #Cmp => #Sbc
-            with #Cpx => #Sbc
-            with #Cpy => #Sbc
-            else => #Pass
-        }
-    }
-
-    //> Carry input: the carry flag, except compares borrow nothing.
-    wire alu_carry_in : Bit {
-        it := match instruction {
-            with #Cmp => true
-            with #Cpx => true
-            with #Cpy => true
-            else => flag_c
-        }
-    }
-
-    //> The current instruction is a shift (accumulator or RMW form).
-    wire is_shift : Bit {
-        it := match instruction {
-            with #Asl => true
-            with #Lsr => true
-            with #Rol => true
-            with #Ror => true
-            else => false
-        }
-    }
-
-    //> The current instruction is a memory read-modify-write.
-    wire is_rmw : Bit {
-        it := match instruction {
-            with #Inc => mode != #Accumulator
-            with #Dec => mode != #Accumulator
-            else => is_shift && mode != #Accumulator
-        }
+    mod opinfo of OpInfo {
+        it.instruction := decoder.instruction
+        it.mode        := decoder.mode
+        it.carry_flag  := flags.flag_c
+        it.alu_operand := alu_operand
     }
 
     mod math of alu::Alu {
         it.a        := alu_left
         it.b        := busif.data
-        it.op       := alu_op
-        it.carry_in := alu_carry_in
-        it.decimal  := flag_d
+        it.op       := opinfo.alu_op
+        it.carry_in := opinfo.alu_carry_in
+        it.decimal  := flags.flag_d
     }
 
     // -- Results --
@@ -821,7 +628,7 @@ pub mod Core {
     //> accumulator, the others write an index register. @Invalid
     //> when the current instruction is not a transfer.
     wire transfer_dest : Valid[WriteReg] {
-        it := match instruction {
+        it := match decoder.instruction {
             with #Tax => @Valid(#X)
             with #Tay => @Valid(#Y)
             with #Txa => @Valid(#A)
@@ -834,12 +641,12 @@ pub mod Core {
     //> The value a load or transfer writes: the transfer's source
     //> register, or the bus operand for LDA/LDX/LDY/PLA.
     wire load_or_transfer_value : Word[8] {
-        it := match instruction {
+        it := match decoder.instruction {
             with #Tax => a
             with #Tay => a
             with #Txa => x
             with #Tya => y
-            with #Tsx => sp
+            with #Tsx => stack.sp
             else => busif.data
         }
     }
@@ -852,19 +659,19 @@ pub mod Core {
         it := match write_reg {
             with @Invalid() => dontcare
             with @Valid(action) => match action {
-                with #A => match instruction {
+                with #A => match decoder.instruction {
                     with #Ora => math.result
                     with #And => math.result
                     with #Eor => math.result
                     with #Adc => math.result
                     with #Sbc => math.result
-                    with #Asl => shift_result
-                    with #Lsr => shift_result
-                    with #Rol => shift_result
-                    with #Ror => shift_result
+                    with #Asl => shifts.result
+                    with #Lsr => shifts.result
+                    with #Rol => shifts.result
+                    with #Ror => shifts.result
                     else => load_or_transfer_value
                 }
-                else match instruction {
+                else match decoder.instruction {
                     with #Inx => write_reg_value + 1w8
                     with #Iny => write_reg_value + 1w8
                     with #Dex => write_reg_value - 1w8
@@ -877,11 +684,11 @@ pub mod Core {
 
     //> The RMW value to write back.
     wire rmw_result : Word[8] {
-        it := match instruction {
-            with #Asl => shift_result
-            with #Lsr => shift_result
-            with #Rol => shift_result
-            with #Ror => shift_result
+        it := match decoder.instruction {
+            with #Asl => shifts.result
+            with #Lsr => shifts.result
+            with #Rol => shifts.result
+            with #Ror => shifts.result
             with #Inc => operand_latch + 1w8
             with #Dec => operand_latch - 1w8
             else => dontcare
@@ -892,37 +699,21 @@ pub mod Core {
     //> accumulator mode, the latched operand for read-modify-write.
     wire shift_input : Word[8] {
         it := if {
-            when mode == #Accumulator => a
+            when decoder.mode == #Accumulator => a
             else => operand_latch
         }
     }
 
-    //> The result of the current shift.
-    wire shift_result : Word[8] {
-        it := match instruction {
-            with #Asl => word(shift_input[7..0], 0w1)
-            with #Lsr => word(0w1, shift_input[8..1])
-            with #Rol => word(shift_input[7..0], flag_c)
-            with #Ror => word(flag_c, shift_input[8..1])
-            else => dontcare
-        }
-    }
-
-    //> The carry produced by a shift (RMW or accumulator mode).
-    wire shift_carry : Bit {
-        it := match instruction {
-            with #Asl => shift_input[7]
-            with #Rol => shift_input[7]
-            with #Lsr => shift_input[0]
-            with #Ror => shift_input[0]
-            else => flag_c
-        }
+    mod shifts of Shifts {
+        it.op        := decoder.instruction
+        it.value     := shift_input
+        it.carry_in  := flags.flag_c
     }
 
     //> The value a store cycle writes: STA/STX/STY store a register;
     //> every other instruction stores nothing.
     wire store_value : Valid[Word[8]] {
-        it := match instruction {
+        it := match decoder.instruction {
             with #Sta => @Valid(a)
             with #Stx => @Valid(x)
             with #Sty => @Valid(y)
@@ -935,8 +726,8 @@ pub mod Core {
     //> Which register an operand-consuming cycle writes: loads take
     //> their destination register, ALU ops write the accumulator.
     wire operand_write_reg : Valid[WriteReg] {
-        it := match operand_class {
-            with #Load => match instruction {
+        it := match opinfo.operand_class {
+            with #Load => match decoder.instruction {
                 with #Lda => @Valid(#A)
                 with #Ldx => @Valid(#X)
                 with #Ldy => @Valid(#Y)
@@ -956,12 +747,12 @@ pub mod Core {
             // Implied instructions write their destination register;
             // accumulator-mode shifts write the accumulator (#Accumulator
             // mode is only ever decoded for the shifts).
-            with @FetchOpcode() => match mode {
+            with @FetchOpcode() => match decoder.mode {
                 with #Accumulator => if {
-                    when is_shift => @Valid(#A)
+                    when opinfo.is_shift => @Valid(#A)
                     else => @Invalid()
                 }
-                else match instruction {
+                else match decoder.instruction {
                     with #Inx => @Valid(#X)
                     with #Iny => @Valid(#Y)
                     with #Dex => @Valid(#X)
@@ -971,12 +762,12 @@ pub mod Core {
             }
             // Immediate operands are consumed on the fetch cycle.
             with @FetchOperand() => if {
-                when mode == #Immediate => operand_write_reg
+                when decoder.mode == #Immediate => operand_write_reg
                 else => @Invalid()
             }
             // Memory operands are consumed on the access cycle.
             with @Access(?) => if {
-                when reads_operand => operand_write_reg
+                when opinfo.reads_operand => operand_write_reg
                 else => @Invalid()
             }
             with @PullAccumulator() => @Valid(#A)
@@ -1005,22 +796,11 @@ pub mod Core {
 
     // -- Bus driver --
 
-    wire bus_addr : Word[16] {
-        it := match state {
-            with @FetchOpcode() => pc
-            with @FetchOperand() => pc
-            with @FetchAddr(?) => pc
-            with @Access(addr) => addr
-            with @WriteBack(addr) => addr
-            with @PushValue() => stack_push_addr
-            with @PushPc(?, ?) => stack_push_addr
-            with @PushStatusInterrupt(?) => stack_push_addr
-            with @PullAccumulator() => stack_pull_addr
-            with @PullProcessorStatus() => stack_pull_addr
-            with @PullPc(?) => stack_pull_addr
-            with @ReadPointer(addr, ?) => addr
-            with @FetchVector(?, addr, ?) => addr
-        }
+    mod busaddr of BusAddr {
+        it.state      := state
+        it.pc         := pc
+        it.stack_push := stack.push_addr
+        it.stack_pull := stack.pull_addr
     }
 
     wire bus_write : Valid[Word[8]]
@@ -1028,7 +808,7 @@ pub mod Core {
     client socket busif of types::Bus
         where it.write dependson reset
     {
-        it.addr  := bus_addr
+        it.addr  := busaddr.addr
         it.write := bus_write
     }
 
@@ -1039,24 +819,548 @@ pub mod Core {
     reg a : Word[8]
     reg x : Word[8]
     reg y : Word[8]
-    reg sp : Word[8]
 
-    reg nmi_prev : Bit
-    reg nmi_pending : Bit
+    // sp is owned by the Stack mod.
+
+    // nmi_prev and nmi_pending are owned by the Interrupts mod.
 
     reg operand_latch : Word[8]
 
     reg addr_low : Word[8]
 
-    reg flag_n : Bit
-    reg flag_z : Bit
-    reg flag_c : Bit
-    reg flag_v : Bit
-    reg flag_d : Bit
-    reg flag_i : Bit
+    // The six status flags are owned by the Flags mod.
 
-    // Interrupt lines are consumed by interrupt_pending.
+    // Interrupt lines are consumed by the Interrupts mod.
 
     reg state : CpuState
 
+}
+
+//> Shift/rotate semantics for the 6502's four shift instructions:
+//> the shifted result and the carry out. `op` must be Asl, Lsr, Rol,
+//> or Ror; other instructions yield dontcare.
+mod Shifts {
+    incoming op        : types::Instruction
+    incoming value     : Word[8]
+    incoming carry_in  : Bit
+
+    outgoing result    : Word[8] dependson op, value, carry_in {
+        it := match op {
+            with #Asl => word(value[7..0], 0w1)
+            with #Lsr => word(0w1, value[8..1])
+            with #Rol => word(value[7..0], carry_in)
+            with #Ror => word(carry_in, value[8..1])
+            else => dontcare
+        }
+    }
+
+    outgoing carry_out : Bit dependson op, value, carry_in {
+        it := match op {
+            with #Asl => value[7]
+            with #Rol => value[7]
+            with #Lsr => value[0]
+            with #Ror => value[0]
+            else => carry_in
+        }
+    }
+}
+
+//> What the current instruction does with its operand byte: a pure
+//> decode of (instruction, mode) into operand usage, ALU operation
+//> selection, and shift/RMW classification. No state knowledge: the
+//> one state-aware input, `alu_operand`, is fed back from Core.
+mod OpInfo {
+    incoming instruction : types::Instruction
+    incoming mode        : types::AddressingMode
+    //> The carry flag, for the no-borrow compare subtracts.
+    incoming carry_flag  : Bit
+    //> An ALU instruction (arithmetic or compare) consumes its operand
+    //> this cycle.
+    incoming alu_operand : Bit
+
+    //> How the current instruction consumes its operand byte.
+    outgoing wire operand_class : OperandClass dependson instruction {
+        it := match instruction {
+            with #Lda => #Load
+            with #Ldx => #Load
+            with #Ldy => #Load
+            with #Ora => #Alu
+            with #And => #Alu
+            with #Eor => #Alu
+            with #Adc => #Alu
+            with #Sbc => #Alu
+            with #Cmp => #Compare
+            with #Cpx => #Compare
+            with #Cpy => #Compare
+            with #Bit => #Bit
+            else => #None
+        }
+    }
+
+    //> The current instruction consumes an operand byte.
+    outgoing reads_operand : Bit dependson instruction {
+        it := operand_class != #None
+    }
+
+    //> ALU operation for the current instruction.
+    outgoing alu_op : types::AluOp dependson instruction {
+        it := match instruction {
+            with #Ora => #Or
+            with #And => #And
+            with #Eor => #Xor
+            with #Adc => #Adc
+            with #Sbc => #Sbc
+            with #Cmp => #Sbc
+            with #Cpx => #Sbc
+            with #Cpy => #Sbc
+            else => #Pass
+        }
+    }
+
+    //> An instruction updating overflow from the ALU this cycle. The
+    //> instruction list stays explicit: the compares also map to
+    //> alu_op #Sbc but must not update V.
+    outgoing alu_v_operand : Bit dependson instruction, alu_operand {
+        it := match instruction {
+            with #Adc => alu_operand
+            with #Sbc => alu_operand
+            else => false
+        }
+    }
+
+    //> Carry input: the carry flag, except compares borrow nothing.
+    outgoing alu_carry_in : Bit dependson instruction, carry_flag {
+        it := match instruction {
+            with #Cmp => true
+            with #Cpx => true
+            with #Cpy => true
+            else => carry_flag
+        }
+    }
+
+    //> The current instruction is a shift (accumulator or RMW form).
+    outgoing wire is_shift : Bit dependson instruction {
+        it := match instruction {
+            with #Asl => true
+            with #Lsr => true
+            with #Rol => true
+            with #Ror => true
+            else => false
+        }
+    }
+
+    //> The current instruction is a memory read-modify-write.
+    outgoing is_rmw : Bit dependson instruction, mode {
+        it := match instruction {
+            with #Inc => mode != #Accumulator
+            with #Dec => mode != #Accumulator
+            else => is_shift && mode != #Accumulator
+        }
+    }
+}
+
+//> The bus address for the current cycle: a read-only projection of
+//> the CPU state onto the memory map. Program-counter states fetch at
+//> PC, stack states at $0100+SP, and the state-carrying states drive
+//> their payload address.
+mod BusAddr {
+    incoming state      : CpuState
+    incoming pc         : Word[16]
+    incoming stack_push : Word[16]
+    incoming stack_pull : Word[16]
+
+    outgoing addr : Word[16] dependson state, pc, stack_push, stack_pull {
+        it := match state {
+            with @FetchOpcode() => pc
+            with @FetchOperand() => pc
+            with @FetchAddr(?) => pc
+            with @Access(payload_addr) => payload_addr
+            with @WriteBack(payload_addr) => payload_addr
+            with @PushValue() => stack_push
+            with @PushPc(?, ?) => stack_push
+            with @PushStatusInterrupt(?) => stack_push
+            with @PullAccumulator() => stack_pull
+            with @PullProcessorStatus() => stack_pull
+            with @PullPc(?) => stack_pull
+            with @ReadPointer(payload_addr, ?) => payload_addr
+            with @FetchVector(?, payload_addr, ?) => payload_addr
+        }
+    }
+}
+
+//> The 6502 stack pointer: pushes decrement, pulls increment, and
+//> TXS copies X. Updates on the data cycle only (tick); reset seeds
+//> $FD. Also derives the $0100-page push and pull addresses.
+mod Stack {
+    incoming clock : Clock
+    incoming reset : Bit
+    //> Data cycle: register updates fire.
+    incoming tick  : Bit
+    //> TXS is executing: copy X into SP.
+    incoming txs     : Bit
+    //> The current cycle pushes onto the stack.
+    incoming is_push : Bit
+    //> The current cycle pulls from the stack.
+    incoming is_pull : Bit
+    incoming x       : Word[8]
+
+    outgoing reg sp : Word[8] {
+        if {
+            when reset {
+                it <= 0xFDw8
+            }
+            when tick {
+                if {
+                    when txs {
+                        it <= x
+                    }
+                    else if {
+                        when is_push {
+                            it <= it - 1w8
+                        }
+                        when is_pull {
+                            it <= it + 1w8
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    //> Push address: $0100 + SP.
+    outgoing push_addr : Word[16] {
+        it := word(0x01w8, sp)
+    }
+
+    //> Pull address: $0100 + SP + 1.
+    outgoing pull_addr : Word[16] {
+        it := word(0x01w8, sp + 1w8)
+    }
+}
+
+//> NMI edge detection and interrupt pending. An NMI edge (falling on
+//> nmi_n) latches `nmi_pending` on either bus phase; a simultaneous
+//> hijack take (set) beats the clear, so the set arm stays first. The
+//> clear is the old nmi_take wire, inlined: a hijacked opcode fetch
+//> with a pending NMI consumes it. (The clear cannot be gated on the
+//> take alone: that would lose a new edge arriving on the hijack
+//> cycle.) `interrupt_pending` is the hijack decision: a pending NMI,
+//> or an IRQ line while interrupts are enabled.
+mod Interrupts {
+    incoming clock : Clock
+    incoming reset : Bit
+    incoming nmi_n : Bit
+    incoming irq_n : Bit
+    //> The I flag is clear: maskable interrupts are enabled.
+    incoming irq_enabled : Bit
+    //> The data cycle of an opcode fetch: the hijack take happens here.
+    incoming fetch_opcode_cycle : Bit
+
+    //> The CPU should service an interrupt at the opcode-fetch edge.
+    outgoing interrupt_pending : Bit dependson irq_n, irq_enabled {
+        it := nmi_pending || (!irq_n && irq_enabled)
+    }
+
+    //> The previous cycle's nmi_n level.
+    reg nmi_prev : Bit {
+        if {
+            when reset {
+                it <= true
+            }
+            else {
+                it <= nmi_n
+            }
+        }
+    }
+
+    //> An NMI edge has been seen and not yet taken.
+    outgoing reg nmi_pending : Bit {
+        if {
+            when reset {
+                it <= false
+            }
+            else {
+                if {
+                    when !nmi_n && nmi_prev {
+                        it <= true
+                    }
+                    when fetch_opcode_cycle && it {
+                        it <= false
+                    }
+                }
+            }
+        }
+    }
+}
+
+//> The 6502 processor status flags: N, V, D, I, Z, C (B is implicit
+//> in the status bytes). Owns the six flag registers and derives the
+//> two status bytes: PHP's (B=1, bit5=1) and the interrupt status
+//> byte (B = BRK). Flag updates fire on the data cycle (tick); reset
+//> seeds N/Z/C/V/D clear and I set.
+//>
+//> The update structure mirrors the original consolidated match:
+//> the opcode-fetch arm owns its state (flag-set instructions, then
+//> the nz_write copy), the pull arm restores all six from the bus,
+//> the push arm sets I, and the else arm covers operand-consuming
+//> states (BIT, ALU, register writes). Arm order is load-bearing:
+//> the first matching arm fires.
+mod Flags {
+    incoming clock : Clock
+    incoming reset : Bit
+    //> Data cycle: flag updates fire.
+    incoming tick  : Bit
+
+    //> The data cycle of an opcode fetch.
+    incoming is_fetch_opcode : Bit
+    //> Pulling the processor status (PLP/RTI).
+    incoming is_pull_status  : Bit
+    //> Pushing the interrupt status byte.
+    incoming is_push_status  : Bit
+    //> The interrupt being pushed is BRK (B flag = 1).
+    incoming brk             : Bit
+
+    incoming instruction : types::Instruction
+    incoming mode        : types::AddressingMode
+
+    //> The accumulator, for BIT's Z flag.
+    incoming a           : Word[8]
+    //> The bus data: PLP/RTI pull, BIT operand.
+    incoming bus_data    : Word[8]
+    incoming nz_write    : Bit
+    incoming nz_value    : Word[8]
+    incoming alu_operand : Bit
+    incoming alu_v_operand : Bit
+    incoming alu_op      : types::AluOp
+    incoming math_negative : Bit
+    incoming math_zero     : Bit
+    incoming math_carry    : Bit
+    incoming math_overflow : Bit
+    incoming shift_carry   : Bit
+    incoming is_writing_modified : Bit
+    incoming is_shift      : Bit
+    //> A BIT instruction is consuming its operand this cycle.
+    incoming bit_operand   : Bit
+
+    outgoing reg flag_n : Bit {
+        if {
+            when reset {
+                it <= false
+            }
+            when tick {
+                if {
+                    when is_fetch_opcode {
+                        if {
+                            when nz_write {
+                                it <= nz_value[7]
+                            }
+                        }
+                    }
+                    when is_pull_status {
+                        it <= bus_data[7]
+                    }
+                    when is_push_status {
+                        // The interrupt takes effect: I sets. N holds.
+                    }
+                    else if {
+                        when bit_operand {
+                            it <= bus_data[7]
+                        }
+                        when alu_operand {
+                            it <= math_negative
+                        }
+                        when nz_write {
+                            it <= nz_value[7]
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    outgoing reg flag_z : Bit {
+        if {
+            when reset {
+                it <= false
+            }
+            when tick {
+                if {
+                    when is_fetch_opcode {
+                        if {
+                            when nz_write {
+                                it <= nz_value == 0w8
+                            }
+                        }
+                    }
+                    when is_pull_status {
+                        it <= bus_data[1]
+                    }
+                    when is_push_status {
+                        // Z holds.
+                    }
+                    else if {
+                        when bit_operand {
+                            it <= (a & bus_data) == 0w8
+                        }
+                        when alu_operand {
+                            it <= math_zero
+                        }
+                        when nz_write {
+                            it <= nz_value == 0w8
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    outgoing reg flag_c : Bit {
+        if {
+            when reset {
+                it <= false
+            }
+            when tick {
+                if {
+                    when is_fetch_opcode {
+                        if {
+                            when instruction == #Sec {
+                                it <= true
+                            }
+                            when instruction == #Clc {
+                                it <= false
+                            }
+                            else if {
+                                when mode == #Accumulator && is_shift {
+                                    it <= shift_carry
+                                }
+                            }
+                        }
+                    }
+                    when is_pull_status {
+                        it <= bus_data[0]
+                    }
+                    when is_push_status {
+                        // C holds.
+                    }
+                    else if {
+                        when alu_operand {
+                            if {
+                                when alu_op == #Adc || alu_op == #Sbc {
+                                    it <= math_carry
+                                }
+                            }
+                        }
+                        when nz_write {
+                            if {
+                                when is_writing_modified && is_shift {
+                                    it <= shift_carry
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    outgoing reg flag_v : Bit {
+        if {
+            when reset {
+                it <= false
+            }
+            when tick {
+                if {
+                    when is_fetch_opcode {
+                        if {
+                            when instruction == #Clv {
+                                it <= false
+                            }
+                        }
+                    }
+                    when is_pull_status {
+                        it <= bus_data[6]
+                    }
+                    when is_push_status {
+                        // V holds.
+                    }
+                    else if {
+                        when bit_operand {
+                            it <= bus_data[6]
+                        }
+                        when alu_operand {
+                            if {
+                                when alu_v_operand {
+                                    it <= math_overflow
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    outgoing reg flag_d : Bit {
+        if {
+            when reset {
+                it <= false
+            }
+            when tick {
+                if {
+                    when is_fetch_opcode {
+                        if {
+                            when instruction == #Sed {
+                                it <= true
+                            }
+                            when instruction == #Cld {
+                                it <= false
+                            }
+                        }
+                    }
+                    when is_pull_status {
+                        it <= bus_data[3]
+                    }
+                }
+            }
+        }
+    }
+
+    outgoing reg flag_i : Bit {
+        if {
+            when reset {
+                it <= true
+            }
+            when tick {
+                if {
+                    when is_fetch_opcode {
+                        if {
+                            when instruction == #Sei {
+                                it <= true
+                            }
+                            when instruction == #Cli {
+                                it <= false
+                            }
+                        }
+                    }
+                    when is_pull_status {
+                        it <= bus_data[2]
+                    }
+                    when is_push_status {
+                        // The interrupt takes effect: I sets.
+                        it <= true
+                    }
+                }
+            }
+        }
+    }
+
+    //> The status byte as pushed by PHP (B=1, bit5=1).
+    outgoing status_byte : Word[8] {
+        it := word(flag_n, flag_v, true, true, flag_d, flag_i, flag_z, flag_c)
+    }
+
+    //> The status byte pushed by an interrupt or BRK (B = BRK).
+    outgoing interrupt_status : Word[8] dependson brk {
+        it := word(flag_n, flag_v, true, brk, flag_d, flag_i, flag_z, flag_c)
+    }
 }
