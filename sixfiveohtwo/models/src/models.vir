@@ -81,13 +81,17 @@ pub mod Memory {
 //> DATAIN[3..0], bit1 -> [7..4], bit2 -> [11..8], bit3 -> [15..12])
 //> and DATAOUT is updated with the word at ADDRESS as it was BEFORE
 //> the write (read-old-data). While CHIPSELECT is low, DATAOUT
-//> holds. STANDBY, SLEEP, and POWEROFF are ignored.
+//> holds.
+//>
+//> Power pins, as in yosys's cells_sim.v: the cell is off while
+//> SLEEP is high or POWEROFF is LOW (POWEROFF is active-low); while
+//> off, writes are dropped and DATAOUT reads 0. STANDBY is ignored.
 //>
 //> The design instantiates the ice40::SbSpram256ka ext mod (yosys
 //> maps the SB_SPRAM256KA cell through its own spram techmap), and
 //> the iverilog sim resolves those plain-named cell instances through
 //> models/shim/sb_spram256ka_sim.sv, which forwards to this module.
-//> ext/Spram.sv — the original Verilog model — remains as the
+//> models/reference/Spram.sv — the original Verilog model — remains as the
 //> reference for the differential testbench.
 pub mod SB_SPRAM256KA {
     incoming CLOCK       : Clock
@@ -101,11 +105,14 @@ pub mod SB_SPRAM256KA {
     incoming POWEROFF    : Bit
 
     //> The word at ADDRESS as it was before this cycle's write.
-    outgoing DATAOUT : Word[16]
+    outgoing DATAOUT : Word[16] dependson SLEEP, POWEROFF
 
     unused STANDBY
-    unused SLEEP
-    unused POWEROFF
+
+    //> The cell is powered off or asleep.
+    wire powered_off : Bit {
+        it := SLEEP || !POWEROFF
+    }
 
     //> MASKWREN expanded to a per-bit write mask: the bits of each
     //> masked nibble pass through, the rest are held.
@@ -125,7 +132,7 @@ pub mod SB_SPRAM256KA {
 
     memory mem[16384] : Word[16] {
         if {
-            when CHIPSELECT && WREN {
+            when CHIPSELECT && WREN && !powered_off {
                 it[dyn ADDRESS] <= write_data
             }
         }
@@ -140,7 +147,7 @@ pub mod SB_SPRAM256KA {
         }
     }
 
-    DATAOUT := dataout_reg
+    DATAOUT := mux(powered_off, 0w16, dataout_reg)
 }
 
 //> Simulation-only behavioral model of a 4 MiB SPI flash chip

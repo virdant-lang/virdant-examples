@@ -42,10 +42,8 @@ test: test-s1 test-s2 test-s3 test-s4 test-s5 test-s6 test-s7
 
 # -- Fomu (iCE40 UP5K) flows --
 
-build/ClkDiv.sv: ext/ClkDiv.sv
-	cp $< $@
-
-# The emitted Verilog (build/*.sv) that the sim flows link.
+# The emitted Verilog (build/*.sv) that the sim flows link; `vir build`
+# also copies ext/ to build/ext/ for synthesis.
 build/.virdant.stamp: $(wildcard src/*.vir) $(wildcard ../lib/*.vir)
 	$(VIR) build
 	touch $@
@@ -70,32 +68,41 @@ models/build/flash_image.hex: build/$(PROG).bin tools/mkflash.py FORCE
 FORCE:
 
 # Differential testbenches (models/tb): each native model against the
-# former ext/ Verilog model it replaces -- random stimulus for the two
-# RAMs, directed SPI transactions for the flash.
+# reference Verilog model it replaces (models/reference, formerly
+# ext/) -- random stimulus for the two RAMs, directed SPI
+# transactions for the flash. Those reference models are
+# simulation-only and must stay out of ext/ (the whole ext/ directory
+# is copied into build/ext/ for synthesis, where $readmemh and
+# $value$plusargs do not exist).
 models-test: models/build/models.sv models/build/flash_image.hex
-	$(IVERILOG) -g2012 models/build/models.sv ext/Spram.sv models/tb/tb_spram.sv -o build/run-model-spram
+	$(IVERILOG) -g2012 models/build/models.sv models/reference/Spram.sv models/tb/tb_spram.sv -o build/run-model-spram
 	./build/run-model-spram
-	$(IVERILOG) -g2012 models/build/models.sv ext/Spram.sv models/tb/tb_memory.sv -o build/run-model-memory
+	$(IVERILOG) -g2012 models/build/models.sv models/reference/Spram.sv models/tb/tb_memory.sv -o build/run-model-memory
 	./build/run-model-memory
-	$(IVERILOG) -g2012 models/build/models.sv ext/Flash.sv models/tb/tb_flash.sv -o build/run-model-flash
+	$(IVERILOG) -g2012 models/build/models.sv models/reference/Flash.sv models/tb/tb_flash.sv -o build/run-model-flash
 	./build/run-model-flash +flashhex=models/build/flash_image.hex
 
-fomu-sim: build/.virdant.stamp models/build/models.sv models/build/flash_image.hex build/ClkDiv.sv
-	$(IVERILOG) -g2012 build/*.sv models/build/models.sv models/shim/sb_spram256ka_sim.sv tb-fomu.sv -o build/run-fomu
+# ClkDiv is an ext mod instantiated directly in Virdant; `vir build`
+# emits it under build/ext/ (in synthesis yosys reads build/ext/, and
+# the SB_SPRAM256KA cells come from yosys's own cell library; in
+# iverilog the plain cell instances resolve through models/shim to the
+# native models::SB_SPRAM256KA).
+fomu-sim: build/.virdant.stamp models/build/models.sv models/build/flash_image.hex
+	$(IVERILOG) -g2012 build/*.sv build/ext/ClkDiv.sv models/build/models.sv models/shim/sb_spram256ka_sim.sv tb-fomu.sv -o build/run-fomu
 	./build/run-fomu
 
-# The memory's SPRAM cells and the ClkDiv divider are instantiated
-# directly in Virdant (ext mods emitted by name) and must exist as
-# Verilog: ClkDiv is copied into build/ for yosys's script (which
-# globs build/*.sv); SB_SPRAM256KA comes from yosys's own cell
-# library, and in iverilog the plain cell instances resolve through
-# models/shim to the native models::SB_SPRAM256KA.
-fomu-build: build/ClkDiv.sv
+# The bitstream. Depends on the sources so a stale bitstream can never
+# be embedded in an upload image (fomu-upload links this file).
+build/sixfiveohtwo.bin: $(wildcard src/*.vir) $(wildcard ../lib/*.vir) $(wildcard ext/*.sv) sixfiveohtwo.extra.pcf
 	$(VIR) bitstream
 
-# Flash image: bitstream at $00000, 64K program at $080000 (with the
-# reset vector patched to $0200). Replaces the Foboot bitstream -- the
-# board's USB/DFU stops working until re-flashed over SPI.
+fomu-build: build/sixfiveohtwo.bin
+
+# Flash image: Foboot writes DFU downloads at flash $040000 (it never
+# overwrites itself), so the image holds the bitstream at image offset
+# 0 (flash $040000) and the 64K program at image offset $40000 (flash
+# $080000, where the boot ROM reads it; reset vector patched to
+# $0200). See tools/mkimg.py.
 #
 # The upload regenerates the image first, then adds the DFU suffix
 # (dfu-suffix needs the filename on its action flag, -a, and refuses
@@ -105,16 +112,16 @@ fomu-build: build/ClkDiv.sv
 # and the Fomu drops off USB the moment the design boots (it holds the
 # USB pins low) -- that is success, not failure, so the specific error
 # is accepted here (the same logic lives in `vir upload`).
-fomu-upload: build/$(PROG).bin
+fomu-upload: build/sixfiveohtwo.bin build/$(PROG).bin
 	python3 tools/mkimg.py build/sixfiveohtwo.bin build/$(PROG).bin build/sixfiveohtwo.img
 	dfu-suffix -v 1209 -p 5bf0 -a build/sixfiveohtwo.img
-	set +e; dfu-util -d 1209:5bf0 -D build/sixfiveohtwo.img 2>&1 | tee /tmp/opencode/dfu.log; rc=$${PIPESTATUS[0]}; set -e; \
-	if grep -q "unable to read DFU status" /tmp/opencode/dfu.log; then \
+	set +e; dfu-util -d 1209:5bf0 -D build/sixfiveohtwo.img 2>&1 | tee build/dfu.log; rc=$${PIPESTATUS[0]}; set -e; \
+	if grep -q "unable to read DFU status" build/dfu.log; then \
 		echo "Uploaded: the board rebooted into the new design (USB gone, as expected)"; \
 	elif test $$rc -eq 0; then \
 		echo "Uploaded"; \
 	else \
-		echo "dfu-util failed:"; cat /tmp/opencode/dfu.log; exit 1; \
+		echo "dfu-util failed:"; cat build/dfu.log; exit 1; \
 	fi
 
 # The suffixless base image (no DFU suffix; fomu-upload adds one).

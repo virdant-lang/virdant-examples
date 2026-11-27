@@ -18,6 +18,10 @@ import types
 //> yosys's memory inference) so the mapping to SPRAM is guaranteed:
 //> inference failed here, mapping both arrays to half a million
 //> flip-flops instead.
+//>
+//> Power pins: POWEROFF is active-LOW (0 powers the cell off: writes
+//> are dropped and DATAOUT reads 0), so it is tied high; STANDBY and
+//> SLEEP are active-high and tied low.
 pub mod Memory {
     incoming clock : Clock
     incoming addr : Word[16]
@@ -68,7 +72,7 @@ pub mod Memory {
         it.CHIPSELECT := true
         it.STANDBY := false
         it.SLEEP := false
-        it.POWEROFF := false
+        it.POWEROFF := true
     }
 
     mod hi of ice40::SbSpram256ka {
@@ -80,7 +84,7 @@ pub mod Memory {
         it.CHIPSELECT := true
         it.STANDBY := false
         it.SLEEP := false
-        it.POWEROFF := false
+        it.POWEROFF := true
     }
 
     wire lo_out : Word[16] {

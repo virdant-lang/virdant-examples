@@ -140,15 +140,14 @@ make build/sixfiveohtwo.img
 make fomu-upload
 ```
 
-**What the upload does — and its one-way nature.** Foboot (the board's DFU
-bootloader) downloads to flash offset 0, so the image must carry *both* the
-new bitstream and the program image the boot ROM reads at `$080000`
-(`tools/mkimg.py` assembles them and patches the program's reset vector to
-`$0200`). Because the download lands at offset 0, uploading **replaces
-Foboot's own bitstream**: this design holds the USB pins low, so afterwards
-the board's USB and DFU are gone — the only way back is reflashing over SPI
-with an external programmer (restore Foboot at `$00000`, or re-upload a
-combined image with one). dfu-util may report `unable to read DFU status
+**What the upload does.** Foboot (the board's DFU bootloader, v2) lives at
+flash `$000000` and writes every DFU download starting at flash `$040000`.
+The image must carry *both* the new bitstream and the program image the
+boot ROM reads at flash `$080000`, so `tools/mkimg.py` places the bitstream
+at image offset 0 (flash `$040000`) and the program at image offset
+`$40000` (flash `$080000`), patching the program's reset vector to `$0200`.
+Foboot is never overwritten: to upload again, replug the board so it comes
+up in the bootloader. dfu-util may report `unable to read DFU status
 after completion` when the board reboots into the new bitstream mid-poll:
 that is *success*, not failure. If dfu-util instead reports `Permission
 denied` (or lists nothing with `dfu-util -l`), install the udev rule the
@@ -162,7 +161,9 @@ flows assemble `asm/$(PROG).s` — ordinary ca65/ld65 assemblies;
 `build/$(PROG).bin` as the program image:
 
 ```sh
-make fomu-build                              # bitstream (once)
+make fomu-build                              # bitstream (automatic as an
+                                             # fomu-upload prerequisite;
+                                             # run explicitly to rebuild)  
 make fomu-upload PROG=myprog                 # assembles + flashes myprog
 make fomu-sim   PROG=myprog                  # ...or simulate it first
 ```
@@ -211,11 +212,16 @@ sixfiveohtwo/
     fomu_top.vir            export mod FomuTop for ice40::Fomu + BusBridge
                             + the ClkDiv ext mod (pad/8 system clock)
   ext/
-    Spram.sv                the former Verilog SPRAM cell model — kept as
-                            the differential reference for the native
-                            rewrite (yosys supplies the cell itself)
-    ClkDiv.sv               the registered divide-by-eight (sim + synthesis)
+    ClkDiv.sv               the registered divide-by-eight (sim + synthesis);
+                            `vir build` copies the whole ext/ directory into
+                            build/ext/ for synthesis, so ext/ must contain
+                            only synthesizable Verilog
   models/
+    reference/
+      Spram.sv              the former Verilog SPRAM cell model (simulation
+                            only) -- kept as the differential reference for
+                            the native rewrite (yosys supplies the cell
+                            itself)
     virdant.toml            the native simulation models as their own
                             Virdant project (their Verilog must never
                             appear in the main build/ — yosys supplies
@@ -230,7 +236,8 @@ sixfiveohtwo/
                             \models::SB_SPRAM256KA to the SB_SPRAM256KA
                             cell instances fomu_memory.vir emits
     tb/                     differential testbenches: each native model
-                            against the former ext/ Verilog model
+                            against the reference Verilog model in
+                            models/reference/
   asm/
     README.md               smoke-test conventions (the contract every
                             test program and expectation file follows)

@@ -35,12 +35,12 @@ module Tb;
     SB_SPRAM256KA lo(
         .CLOCK(clock), .ADDRESS(widx), .DATAIN(din), .MASKWREN(mask),
         .WREN(wren && !sel), .CHIPSELECT(1'b1),
-        .STANDBY(1'b0), .SLEEP(1'b0), .POWEROFF(1'b0), .DATAOUT(lo_out)
+        .STANDBY(1'b0), .SLEEP(1'b0), .POWEROFF(1'b1), .DATAOUT(lo_out)
     );
     SB_SPRAM256KA hi(
         .CLOCK(clock), .ADDRESS(widx), .DATAIN(din), .MASKWREN(mask),
         .WREN(wren && sel), .CHIPSELECT(1'b1),
-        .STANDBY(1'b0), .SLEEP(1'b0), .POWEROFF(1'b0), .DATAOUT(hi_out)
+        .STANDBY(1'b0), .SLEEP(1'b0), .POWEROFF(1'b1), .DATAOUT(hi_out)
     );
 
     wire [7:0] rdata_ref = lane ? (sel ? hi_out[15:8] : lo_out[15:8])

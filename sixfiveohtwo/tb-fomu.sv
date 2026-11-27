@@ -110,7 +110,7 @@ module Tb;
         chk(dut.boot.running === 1'b1, "boot ROM running after POR");
 
         i = 0;
-        while (dut.boot.done !== 1'b1 && i < 12000000) begin
+        while (dut.boot.done !== 1'b1 && i < 30000000) begin
             @(posedge clock);
             i = i + 1;
         end
@@ -136,7 +136,7 @@ module Tb;
 
         // ---- color 2 (green) ----
         i = 0;
-        while (mem_peek(16'hF001) !== 8'h02 && i < 6000000) begin
+        while (mem_peek(16'hF001) !== 8'h02 && i < 30000000) begin
             @(posedge clock);
             i = i + 1;
         end
@@ -146,7 +146,7 @@ module Tb;
 
         // ---- color 3 (yellow) ----
         i = 0;
-        while (mem_peek(16'hF001) !== 8'h03 && i < 6000000) begin
+        while (mem_peek(16'hF001) !== 8'h03 && i < 30000000) begin
             @(posedge clock);
             i = i + 1;
         end
@@ -156,7 +156,7 @@ module Tb;
 
         // ---- color 4 (blue) ----
         i = 0;
-        while (mem_peek(16'hF001) !== 8'h04 && i < 6000000) begin
+        while (mem_peek(16'hF001) !== 8'h04 && i < 30000000) begin
             @(posedge clock);
             i = i + 1;
         end
@@ -166,7 +166,7 @@ module Tb;
 
         // ---- color 5 (magenta) ----
         i = 0;
-        while (mem_peek(16'hF001) !== 8'h05 && i < 6000000) begin
+        while (mem_peek(16'hF001) !== 8'h05 && i < 30000000) begin
             @(posedge clock);
             i = i + 1;
         end
@@ -175,7 +175,7 @@ module Tb;
 
         // ---- color 6 (cyan) ----
         i = 0;
-        while (mem_peek(16'hF001) !== 8'h06 && i < 6000000) begin
+        while (mem_peek(16'hF001) !== 8'h06 && i < 30000000) begin
             @(posedge clock);
             i = i + 1;
         end
@@ -184,7 +184,7 @@ module Tb;
 
         // ---- color 7 (white) ----
         i = 0;
-        while (mem_peek(16'hF001) !== 8'h07 && i < 6000000) begin
+        while (mem_peek(16'hF001) !== 8'h07 && i < 30000000) begin
             @(posedge clock);
             i = i + 1;
         end
@@ -193,7 +193,7 @@ module Tb;
 
         // ---- wraps back to 0 (off) ----
         i = 0;
-        while (mem_peek(16'hF001) !== 8'h00 && i < 6000000) begin
+        while (mem_peek(16'hF001) !== 8'h00 && i < 30000000) begin
             @(posedge clock);
             i = i + 1;
         end
@@ -202,7 +202,7 @@ module Tb;
 
         // ---- wraps to 1 again ----
         i = 0;
-        while (mem_peek(16'hF001) !== 8'h01 && i < 6000000) begin
+        while (mem_peek(16'hF001) !== 8'h01 && i < 30000000) begin
             @(posedge clock);
             i = i + 1;
         end

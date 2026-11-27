@@ -27,7 +27,7 @@ module Tb;
         .CHIPSELECT(CHIPSELECT),
         .STANDBY(1'b0),
         .SLEEP(1'b0),
-        .POWEROFF(1'b0),
+        .POWEROFF(1'b1),
         .DATAOUT(DATAOUT_ref)
     );
 
@@ -40,7 +40,7 @@ module Tb;
         .CHIPSELECT(CHIPSELECT),
         .STANDBY(1'b0),
         .SLEEP(1'b0),
-        .POWEROFF(1'b0),
+        .POWEROFF(1'b1),
         .DATAOUT(DATAOUT_native)
     );
 
