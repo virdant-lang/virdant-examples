@@ -7,6 +7,7 @@
 
 import alu
 import types
+import decode
 
 //> One state of the processor state machine.
 //>
@@ -17,38 +18,53 @@ union type CpuState {
     FetchOpcode()
     //> Fetch an immediate operand, relative offset, or zero page address.
     FetchOperand()
-    //> Fetch the low byte of an absolute address at PC.
-    FetchLow()
-    //> Fetch the high byte of an absolute address at PC.
-    FetchHigh()
+    //> Fetch one byte of an absolute address at PC: the low byte, or
+    //> at #High the high byte that completes the effective address.
+    FetchAddr(phase : Phase)
     //> Access memory at an effective address: load or store.
     Access(addr : Word[16])
-    //> Fetch the low byte of a pointer (indexed/indirect modes).
-    ReadPointerLow(pointer_addr : Word[16])
-    //> Fetch the high byte of a pointer.
-    ReadPointerHigh(pointer_addr : Word[16])
+    //> Fetch one byte of a pointer (indexed/indirect modes): the low
+    //> byte, or at #High the byte at the incremented pointer address.
+    ReadPointer(pointer_addr : Word[16], phase : Phase)
     //> Write the modified value back (RMW ops).
-    WriteModified(addr : Word[16])
+    WriteBack(addr : Word[16])
     //> Push a register or status byte (PHA/PHP).
     PushValue()
-    //> Push the high byte of the return address (JSR; BRK/IRQ/NMI later).
-    PushPcHigh(software : Bit)
-    //> Push the low byte of the return address.
-    PushPcLow(software : Bit)
-    //> Push the status byte (B = software), set I, fetch the vector.
-    PushStatusInterrupt(software : Bit)
+    //> Push one byte of the return address: #High pushes PC's high
+    //> byte, #Low pushes its low byte (JSR; BRK/IRQ/NMI).
+    PushPc(kind : InterruptKind, phase : Phase)
+    //> Push the status byte (B = BRK), set I, fetch the vector.
+    PushStatusInterrupt(kind : InterruptKind)
     //> Pull the accumulator (PLA).
     PullAccumulator()
     //> Pull the processor status (PLP; RTI later).
     PullProcessorStatus()
-    //> Pull the low byte of the return address (RTS; RTI later).
-    PullPcLow()
-    //> Pull the high byte of the return address.
-    PullPcHigh()
-    //> Fetch the low byte of a vector (reset for now).
-    FetchVectorLow(vector_addr : Word[16])
-    //> Fetch the high byte of a vector.
-    FetchVectorHigh(vector_addr : Word[16])
+    //> Pull one byte of the return address: #Low pulls the low byte,
+    //> #High pulls the high byte and resumes (RTS; RTI).
+    PullPc(phase : Phase)
+    //> Fetch one byte of an interrupt vector: the low byte, or at
+    //> #High the high byte that becomes PC.
+    FetchVector(kind : InterruptKind, vector_addr : Word[16], phase : Phase)
+}
+
+//> Which interrupt flavor a push/vector-fetch sequence services.
+enum type InterruptKind {
+    //> Hardware reset: fetches the vector at $FFFC; pushes nothing.
+    Reset
+    //> Software interrupt (BRK): B is pushed as 1, vector $FFFE.
+    Brk
+    //> Maskable interrupt request: B is pushed as 0, vector $FFFE.
+    Irq
+    //> Non-maskable interrupt: B is pushed as 0, vector $FFFA.
+    Nmi
+}
+
+//> Which byte of a two-cycle transfer a state handles.
+enum type Phase {
+    //> The low byte, or the first byte pushed.
+    Low
+    //> The high byte, or the second byte pushed.
+    High
 }
 
 //> Which programmer-visible register an instruction's data path
@@ -77,6 +93,14 @@ enum type OperandClass {
     Compare
     //> Bit: the operand only sets flags.
     Bit
+}
+
+//> Which stack operation a cycle performs.
+enum type StackAction {
+    //> Push onto the stack: SP decrements, the cycle writes.
+    Push
+    //> Pull from the stack: SP increments, the cycle reads.
+    Pull
 }
 
 //> The 6502 processor core.
@@ -116,7 +140,6 @@ pub mod Core {
             addr_low <= 0w8
             operand_latch <= 0w8
             ir <= 0w8
-            serving_nmi <= false
             pc <= 0w16
             nmi_pending <= false
             flag_n <= false
@@ -125,7 +148,7 @@ pub mod Core {
             flag_v <= false
             flag_d <= false
             flag_i <= true
-            state <= @FetchVectorLow(0xFFFCw16)
+            state <= @FetchVector(#Reset, 0xFFFCw16, #Low)
             decode_opcode := ir
             bus_write := @Invalid()
         }
@@ -133,31 +156,32 @@ pub mod Core {
             nmi_prev <= nmi_n
             // The transition table: one exhaustive match state drives
             // every register and wire keyed on the bus phase, including
-            // the next state. Defaults that used to live in
-            // per-section `else` arms (decode_opcode := ir,
+            // the next state. Flag updates are consolidated into the
+            // single driver below the match. Defaults that used to
+            // live in per-section `else` arms (decode_opcode := ir,
             // bus_write := @Invalid()) are written out in each arm.
             match state {
                 with @FetchOpcode() {
                     decode_opcode := busif.data
                     if {
                         when interrupt_pending {
-                            // Hijack: force the BRK opcode so the push sequence
-                            // behaves exactly like a software interrupt.
+                            // Hijack: force the BRK opcode so the push
+                            // sequence runs; the pushed B flag and vector
+                            // come from the real interrupt kind.
                             ir <= 0w8
-                            serving_nmi <= nmi_pending
-                            state <= @PushPcHigh(false)
+                            state <= @PushPc(mux(nmi_pending, #Nmi, #Irq), #High)
                         }
                         else {
                             ir <= busif.data
                             state <= match instruction {
-                                with #Brk => @PushPcHigh(true)
+                                with #Brk => @PushPc(#Brk, #High)
                                 with #Rti => @PullProcessorStatus()
                                 with #Pha => @PushValue()
                                 with #Php => @PushValue()
                                 with #Pla => @PullAccumulator()
                                 with #Plp => @PullProcessorStatus()
-                                with #Rts => @PullPcLow()
-                                else => match mode {
+                                with #Rts => @PullPc(#Low)
+                                else match mode {
                                     with #Implied => @FetchOpcode()
                                     with #Accumulator => @FetchOpcode()
                                     with #Immediate => @FetchOperand()
@@ -167,17 +191,12 @@ pub mod Core {
                                     with #IndirectX => @FetchOperand()
                                     with #IndirectY => @FetchOperand()
                                     with #Relative => @FetchOperand()
-                                    with #Absolute => @FetchLow()
-                                    with #AbsoluteX => @FetchLow()
-                                    with #AbsoluteY => @FetchLow()
-                                    with #Indirect => @FetchLow()
+                                    with #Absolute => @FetchAddr(#Low)
+                                    with #AbsoluteX => @FetchAddr(#Low)
+                                    with #AbsoluteY => @FetchAddr(#Low)
+                                    with #Indirect => @FetchAddr(#Low)
                                 }
                             }
-                        }
-                    }
-                    if {
-                        when instruction == #Txs {
-                            sp <= x
                         }
                     }
                     if {
@@ -200,7 +219,7 @@ pub mod Core {
                 with @FetchOperand() {
                     decode_opcode := ir
                     if {
-                        when mode_relative && branch_taken {
+                        when mode == #Relative && branch_taken {
                             pc <= pc + 1w16 + sext(busif.data)
                         }
                         else {
@@ -213,93 +232,100 @@ pub mod Core {
                         with #ZeroPage => @Access(word(0w8, busif.data))
                         with #ZeroPageX => @Access(word(0w8, busif.data + x))
                         with #ZeroPageY => @Access(word(0w8, busif.data + y))
-                        with #IndirectX => @ReadPointerLow(word(0w8, busif.data + x))
-                        with #IndirectY => @ReadPointerLow(word(0w8, busif.data))
+                        with #IndirectX => @ReadPointer(word(0w8, busif.data + x), #Low)
+                        with #IndirectY => @ReadPointer(word(0w8, busif.data), #Low)
                         else => @FetchOpcode()
                     }
                     bus_write := @Invalid()
                 }
-                with @FetchLow() {
+                with @FetchAddr(phase) {
                     decode_opcode := ir
-                    addr_low <= busif.data
-                    pc <= pc + 1w16
-                    state <= match instruction {
-                        with #Jsr => @PushPcHigh(false)
-                        else => @FetchHigh()
+                    match phase {
+                        with #Low {
+                            addr_low <= busif.data
+                            pc <= pc + 1w16
+                            state <= match instruction {
+                                // JSR never reaches the status push, so
+                                // its kind is a dontcare.
+                                with #Jsr => @PushPc(#Brk, #High)
+                                else => @FetchAddr(#High)
+                            }
+                        }
+                        with #High {
+                            match mode {
+                                // JMP/JSR consume the high byte as the
+                                // jump target; every other #Absolute
+                                // access reads through it. (JSR itself
+                                // never reaches this phase — it pushes
+                                // between the two halves — but the arm
+                                // keeps the decoded mode honest.)
+                                with #Absolute match instruction {
+                                    with #Jmp {
+                                        pc <= word(busif.data, addr_low)
+                                        state <= @FetchOpcode()
+                                    }
+                                    with #Jsr {
+                                        pc <= word(busif.data, addr_low)
+                                        state <= @FetchOpcode()
+                                    }
+                                    else {
+                                        pc <= pc + 1w16
+                                        state <= @Access(word(busif.data, addr_low))
+                                    }
+                                }
+                                else {
+                                    pc <= pc + 1w16
+                                    state <= match mode {
+                                        with #AbsoluteX => @Access(word(busif.data, addr_low) + zext(x))
+                                        with #AbsoluteY => @Access(word(busif.data, addr_low) + zext(y))
+                                        with #Indirect => @ReadPointer(word(busif.data, addr_low), #Low)
+                                        else => @FetchOpcode()
+                                    }
+                                }
+                            }
+                        }
                     }
                     bus_write := @Invalid()
                 }
-                with @FetchHigh() {
+                with @FetchVector(kind, addr, phase) {
                     decode_opcode := ir
-                    match mode {
-                        // JMP/JSR consume the high byte as the jump
-                        // target; every other #Absolute access reads
-                        // through it. (JSR itself never reaches this
-                        // state — it diverts at @FetchLow — but the
-                        // arm keeps the decoded mode honest.)
-                        with #Absolute match instruction {
-                            with #Jmp {
-                                pc <= word(busif.data, addr_low)
-                                state <= @FetchOpcode()
-                            }
-                            with #Jsr {
-                                pc <= word(busif.data, addr_low)
-                                state <= @FetchOpcode()
-                            }
-                            else {
-                                pc <= pc + 1w16
-                                state <= @Access(word(busif.data, addr_low))
+                    match phase {
+                        with #Low {
+                            addr_low <= busif.data
+                            state <= @FetchVector(kind, addr + 1w16, #High)
+                        }
+                        with #High {
+                            pc <= word(busif.data, addr_low)
+                            state <= @FetchOpcode()
+                        }
+                    }
+                    bus_write := @Invalid()
+                }
+                with @ReadPointer(addr, phase) {
+                    decode_opcode := ir
+                    match phase {
+                        with #Low {
+                            addr_low <= busif.data
+                            state <= match mode {
+                                with #Indirect => @ReadPointer(word(addr[16..8], addr[8..0] + 1w8), #High)
+                                // Pointers for (zp,X) and (zp),Y always
+                                // live in page zero; the low-byte add
+                                // wraps at 8 bits.
+                                else => @ReadPointer(word(0w8, addr[8..0] + 1w8), #High)
                             }
                         }
-                        else {
-                            pc <= pc + 1w16
+                        with #High {
+                            if {
+                                when mode == #Indirect {
+                                    pc <= word(busif.data, addr_low)
+                                }
+                            }
                             state <= match mode {
-                                with #AbsoluteX => @Access(word(busif.data, addr_low) + zext(x))
-                                with #AbsoluteY => @Access(word(busif.data, addr_low) + zext(y))
-                                with #Indirect => @ReadPointerLow(word(busif.data, addr_low))
+                                with #IndirectX => @Access(word(busif.data, addr_low))
+                                with #IndirectY => @Access(word(busif.data, addr_low) + zext(y))
                                 else => @FetchOpcode()
                             }
                         }
-                    }
-                    bus_write := @Invalid()
-                }
-                with @FetchVectorLow(addr) {
-                    decode_opcode := ir
-                    addr_low <= busif.data
-                    state <= @FetchVectorHigh(addr + 1w16)
-                    bus_write := @Invalid()
-                }
-                with @FetchVectorHigh(_) {
-                    decode_opcode := ir
-                    // The vector has been consumed; clear so a later BRK
-                    // uses the IRQ/BRK vector again.
-                    serving_nmi <= false
-                    pc <= word(busif.data, addr_low)
-                    state <= @FetchOpcode()
-                    bus_write := @Invalid()
-                }
-                with @ReadPointerLow(addr) {
-                    decode_opcode := ir
-                    addr_low <= busif.data
-                    state <= match mode {
-                        with #Indirect => @ReadPointerHigh(word(addr[16..8], addr[8..0] + 1w8))
-                        // Pointers for (zp,X) and (zp),Y always live in
-                        // page zero; the low-byte add wraps at 8 bits.
-                        else => @ReadPointerHigh(word(0w8, addr[8..0] + 1w8))
-                    }
-                    bus_write := @Invalid()
-                }
-                with @ReadPointerHigh(_) {
-                    decode_opcode := ir
-                    if {
-                        when mode == #Indirect {
-                            pc <= word(busif.data, addr_low)
-                        }
-                    }
-                    state <= match mode {
-                        with #IndirectX => @Access(word(busif.data, addr_low))
-                        with #IndirectY => @Access(word(busif.data, addr_low) + zext(y))
-                        else => @FetchOpcode()
                     }
                     bus_write := @Invalid()
                 }
@@ -308,135 +334,87 @@ pub mod Core {
                     if {
                         when is_rmw {
                             operand_latch <= busif.data
-                            state <= @WriteModified(addr)
+                            state <= @WriteBack(addr)
                         }
                         else {
                             state <= @FetchOpcode()
                         }
                     }
-                    if {
-                        when instruction == #Sta || instruction == #Stx || instruction == #Sty {
-                            bus_write := @Valid(store_value)
-                        }
-                        else {
-                            bus_write := @Invalid()
-                        }
-                    }
+                    bus_write := store_value
                 }
-                with @WriteModified(_) {
+                with @WriteBack(?) {
                     decode_opcode := ir
                     state <= @FetchOpcode()
                     bus_write := @Valid(rmw_result)
                 }
                 with @PushValue() {
                     decode_opcode := ir
-                    sp <= sp - 1w8
                     state <= @FetchOpcode()
                     bus_write := @Valid(push_value)
                 }
-                with @PushPcHigh(sw) {
+                with @PushPc(kind, phase) {
                     decode_opcode := ir
-                    sp <= sp - 1w8
-                    state <= @PushPcLow(sw)
-                    bus_write := @Valid(pc[16..8])
-                }
-                with @PushPcLow(software) {
-                    decode_opcode := ir
-                    sp <= sp - 1w8
-                    // JSR continues to the operand fetch; BRK and
-                    // interrupt hijacks (ir forced to $00) push the
-                    // status byte next, B = 1 for BRK, 0 for a
-                    // hardware interrupt.
-                    state <= match instruction {
-                        with #Jsr => @FetchHigh()
-                        else => @PushStatusInterrupt(software)
+                    match phase {
+                        with #High {
+                            state <= @PushPc(kind, #Low)
+                            bus_write := @Valid(pc[16..8])
+                        }
+                        with #Low {
+                            // JSR continues to the operand fetch (its
+                            // kind is never consumed); BRK and interrupt
+                            // hijacks (ir forced to $00) push the status
+                            // byte next.
+                            state <= match instruction {
+                                with #Jsr => @FetchAddr(#High)
+                                else => @PushStatusInterrupt(kind)
+                            }
+                            bus_write := @Valid(pc[8..0])
+                        }
                     }
-                    bus_write := @Valid(pc[8..0])
                 }
-                with @PushStatusInterrupt(_) {
+                with @PushStatusInterrupt(kind) {
                     decode_opcode := ir
-                    sp <= sp - 1w8
-                    state <= @FetchVectorLow(interrupt_vector)
+                    state <= @FetchVector(kind, interrupt_vector, #Low)
                     bus_write := @Valid(interrupt_status)
                 }
                 with @PullAccumulator() {
                     decode_opcode := ir
-                    sp <= sp + 1w8
                     state <= @FetchOpcode()
                     bus_write := @Invalid()
                 }
                 with @PullProcessorStatus() {
                     decode_opcode := ir
-                    sp <= sp + 1w8
                     state <= match instruction {
-                        with #Rti => @PullPcLow()
+                        with #Rti => @PullPc(#Low)
                         else => @FetchOpcode()
                     }
                     bus_write := @Invalid()
                 }
-                with @PullPcLow() {
+                with @PullPc(phase) {
                     decode_opcode := ir
-                    sp <= sp + 1w8
-                    addr_low <= busif.data
-                    state <= @PullPcHigh()
-                    bus_write := @Invalid()
-                }
-                with @PullPcHigh() {
-                    decode_opcode := ir
-                    sp <= sp + 1w8
-                    // RTS resumes after the pushed return-1 (hence +1);
-                    // RTI resumes at the exact pushed PC.
-                    pc <= match instruction {
-                        with #Rts => word(busif.data, addr_low) + 1w16
-                        else => word(busif.data, addr_low)
-                    }
-                    state <= @FetchOpcode()
-                    bus_write := @Invalid()
-                }
-            }
-            // Register writes: one Valid[WriteReg] wire selects the
-            // register (if any) updated this cycle; each arm performs
-            // its own register's write.
-            match write_reg {
-                with @Valid(which) match which {
-                    with #A {
-                        a <= result_reg
-                    }
-                    with #X {
-                        x <= result_reg
-                    }
-                    with #Y {
-                        y <= result_reg
-                    }
-                }
-                with @Invalid() {
-                }
-            }
-            // An NMI edge latches pending on either bus phase; a
-            // simultaneous hijack take (set) beats the clear, so the
-            // set arm stays first. The clear is the old nmi_take wire,
-            // inlined: a hijacked opcode fetch with a pending NMI
-            // consumes it. (It cannot move into the @FetchOpcode()
-            // transition arm: that would make it a second standalone
-            // driver, ahead of the set, and a new edge arriving on the
-            // hijack cycle would be lost.)
-            if {
-                when nmi_edge {
-                    nmi_pending <= true
-                }
-                when state == @FetchOpcode() {
-                    if {
-                        when nmi_pending {
-                            nmi_pending <= false
+                    match phase {
+                        with #Low {
+                            addr_low <= busif.data
+                            state <= @PullPc(#High)
+                        }
+                        with #High {
+                            // RTS resumes after the pushed return-1
+                            // (hence +1); RTI resumes at the exact
+                            // pushed PC.
+                            pc <= match instruction {
+                                with #Rts => word(busif.data, addr_low) + 1w16
+                                else => word(busif.data, addr_low)
+                            }
+                            state <= @FetchOpcode()
                         }
                     }
+                    bus_write := @Invalid()
                 }
             }
-            // Flags. Arms whose conditions overlap (the ALU and
-            // NZ-write families) nest their sub-conditions so every
-            // affected flag still receives its update; the first
-            // matching arm fires, which preserves the ALU-over-NZ
-            // priority for N.
+
+            // Flag updates keyed on the state: the explicit arms own
+            // their states outright, and the else arm covers every
+            // state that consumes an operand or writes a register.
             match state {
                 with @FetchOpcode() {
                     match instruction {
@@ -461,31 +439,12 @@ pub mod Core {
                         with #Clv {
                             flag_v <= false
                         }
-                        with #Asl if {
-                            when mode == #Accumulator {
-                                flag_c <= acc_shift_carry
-                            }
-                        }
-                        with #Lsr if {
-                            when mode == #Accumulator {
-                                flag_c <= acc_shift_carry
-                            }
-                        }
-                        with #Rol if {
-                            when mode == #Accumulator {
-                                flag_c <= acc_shift_carry
-                            }
-                        }
-                        with #Ror if {
-                            when mode == #Accumulator {
-                                flag_c <= acc_shift_carry
+                        else if {
+                            when mode == #Accumulator && is_shift {
+                                flag_c <= shift_carry
                             }
                         }
                     }
-                    // Transfers and accumulator shifts update N/Z through
-                    // the generic nz_write path: write_reg is valid exactly
-                    // for those instructions, and nz_value already resolves
-                    // to the written register's value this cycle.
                     if {
                         when nz_write {
                             flag_n <= nz_value[7]
@@ -501,40 +460,20 @@ pub mod Core {
                     flag_d <= busif.data[3]
                     flag_i <= busif.data[2]
                 }
-                with @PushStatusInterrupt(_) {
+                with @PushStatusInterrupt(?) {
+                    // The interrupt takes effect: I sets.
                     flag_i <= true
                 }
                 else if {
-                    // BIT consumes its operand purely for flags. The
-                    // operand byte is on the bus during the immediate
-                    // fetch or the memory access, never while a
-                    // zero-page address byte is being fetched.
-                    when instruction == #Bit {
-                        match state {
-                            with @FetchOperand() if {
-                                when mode == #Immediate {
-                                    flag_n <= busif.data[7]
-                                    flag_z <= (a & busif.data) == 0w8
-                                    flag_v <= busif.data[6]
-                                }
-                            }
-                            with @Access(_) {
-                                flag_n <= busif.data[7]
-                                flag_z <= (a & busif.data) == 0w8
-                                flag_v <= busif.data[6]
-                            }
-                        }
+                    when instruction == #Bit && (immediate_operand || memory_operand) {
+                        flag_n <= busif.data[7]
+                        flag_z <= (a & busif.data) == 0w8
+                        flag_v <= busif.data[6]
                     }
                     when alu_operand {
-                        // The ALU knows the NMOS decimal N quirks (the
-                        // intermediate high-nibble sum for decimal ADC, the
-                        // binary subtract for decimal SBC).
                         flag_n <= math.negative
                         flag_z <= math.nz_source == 0w8
                         if {
-                            // Carry updates exactly for the add/subtract
-                            // alu_ops; the compares deliberately map to
-                            // #Sbc, so the set falls out of alu_op.
                             when alu_op == #Adc || alu_op == #Sbc {
                                 flag_c <= math.carry
                                 if {
@@ -549,9 +488,65 @@ pub mod Core {
                         flag_n <= nz_value[7]
                         flag_z <= nz_value == 0w8
                         if {
-                            when is_writing_modified && (instruction == #Asl || instruction == #Lsr || instruction == #Rol || instruction == #Ror) {
+                            when is_writing_modified && is_shift {
                                 flag_c <= shift_carry
                             }
+                        }
+                    }
+                }
+            }
+            // Register writes: one Valid[WriteReg] wire selects the
+            // register (if any) updated this cycle; each arm performs
+            // its own register's write.
+            match write_reg {
+                with @Valid(action) match action {
+                    with #A {
+                        a <= result_reg
+                    }
+                    with #X {
+                        x <= result_reg
+                    }
+                    with #Y {
+                        y <= result_reg
+                    }
+                }
+            }
+            // Stack pointer: every push decrements, every pull
+            // increments, and TXS copies X. Hoisted out of the
+            // transition arms so this is the one driver of sp on the
+            // data cycle; TXS keeps its FetchOpcode guard because the
+            // two cases never coincide.
+            if {
+                when state == @FetchOpcode() && instruction == #Txs {
+                    sp <= x
+                }
+                else match stack_action {
+                    with @Valid(action) match action {
+                        with #Push {
+                            sp <= sp - 1w8
+                        }
+                        with #Pull {
+                            sp <= sp + 1w8
+                        }
+                    }
+                }
+            }
+            // An NMI edge latches pending on either bus phase; a
+            // simultaneous hijack take (set) beats the clear, so the
+            // set arm stays first. The clear is the old nmi_take wire,
+            // inlined: a hijacked opcode fetch with a pending NMI
+            // consumes it. (It cannot move into the @FetchOpcode()
+            // transition arm: that would make it a second standalone
+            // driver, ahead of the set, and a new edge arriving on the
+            // hijack cycle would be lost.)
+            if {
+                when nmi_edge {
+                    nmi_pending <= true
+                }
+                when state == @FetchOpcode() {
+                    if {
+                        when nmi_pending {
+                            nmi_pending <= false
                         }
                     }
                 }
@@ -575,7 +570,7 @@ pub mod Core {
 
     wire is_writing_modified : Bit {
         it := match state {
-            with @WriteModified(_) => true
+            with @WriteBack(?) => true
             else => false
         }
     }
@@ -594,9 +589,15 @@ pub mod Core {
         it := nmi_pending || (!irq_n && !flag_i)
     }
 
-    //> The vector address for the interrupt being serviced.
+    //> The vector address for the interrupt kind being serviced.
     wire interrupt_vector : Word[16] {
-        it := mux(serving_nmi, 0xFFFAw16, 0xFFFEw16)
+        it := match state {
+            with @PushStatusInterrupt(kind) => match kind {
+                with #Nmi => 0xFFFAw16
+                else => 0xFFFEw16
+            }
+            else => dontcare
+        }
     }
 
     // -- Stack --
@@ -611,15 +612,28 @@ pub mod Core {
         it := word(0x01w8, sp + 1w8)
     }
 
+    //> The stack operation of the current cycle, if any.
+    wire stack_action : Valid[StackAction] {
+        it := match state {
+            with @PushValue() => @Valid(#Push)
+            with @PushPc(?, ?) => @Valid(#Push)
+            with @PushStatusInterrupt(?) => @Valid(#Push)
+            with @PullAccumulator() => @Valid(#Pull)
+            with @PullProcessorStatus() => @Valid(#Pull)
+            with @PullPc(?) => @Valid(#Pull)
+            else => @Invalid()
+        }
+    }
+
     //> The status byte as pushed by PHP (B=1, bit5=1).
     wire status_byte : Word[8] {
         it := word(flag_n, flag_v, true, true, flag_d, flag_i, flag_z, flag_c)
     }
 
-    //> The status byte pushed by an interrupt or BRK (B = software).
+    //> The status byte pushed by an interrupt or BRK (B = BRK).
     wire interrupt_status : Word[8] {
         it := match state {
-            with @PushStatusInterrupt(software) => word(flag_n, flag_v, true, software, flag_d, flag_i, flag_z, flag_c)
+            with @PushStatusInterrupt(kind) => word(flag_n, flag_v, true, kind == #Brk, flag_d, flag_i, flag_z, flag_c)
             else => dontcare
         }
     }
@@ -643,620 +657,14 @@ pub mod Core {
     // addressing mode: each arm drives both wires together, so the
     // two can never drift out of sync.
     wire instruction : types::Instruction
+    wire mode : types::AddressingMode
 
-    match decode_opcode : Word[8] {
-        with 0xA9w8 {
-            instruction := #Lda
-            mode := #Immediate
-        }
-        with 0xA5w8 {
-            instruction := #Lda
-            mode := #ZeroPage
-        }
-        with 0xADw8 {
-            instruction := #Lda
-            mode := #Absolute
-        }
-        with 0xA2w8 {
-            instruction := #Ldx
-            mode := #Immediate
-        }
-        with 0xA6w8 {
-            instruction := #Ldx
-            mode := #ZeroPage
-        }
-        with 0xAEw8 {
-            instruction := #Ldx
-            mode := #Absolute
-        }
-        with 0xA0w8 {
-            instruction := #Ldy
-            mode := #Immediate
-        }
-        with 0xA4w8 {
-            instruction := #Ldy
-            mode := #ZeroPage
-        }
-        with 0xACw8 {
-            instruction := #Ldy
-            mode := #Absolute
-        }
-        with 0x85w8 {
-            instruction := #Sta
-            mode := #ZeroPage
-        }
-        with 0x8Dw8 {
-            instruction := #Sta
-            mode := #Absolute
-        }
-        with 0x86w8 {
-            instruction := #Stx
-            mode := #ZeroPage
-        }
-        with 0x8Ew8 {
-            instruction := #Stx
-            mode := #Absolute
-        }
-        with 0x84w8 {
-            instruction := #Sty
-            mode := #ZeroPage
-        }
-        with 0x8Cw8 {
-            instruction := #Sty
-            mode := #Absolute
-        }
-        with 0xAAw8 {
-            instruction := #Tax
-            mode := #Implied
-        }
-        with 0xA8w8 {
-            instruction := #Tay
-            mode := #Implied
-        }
-        with 0x8Aw8 {
-            instruction := #Txa
-            mode := #Implied
-        }
-        with 0x98w8 {
-            instruction := #Tya
-            mode := #Implied
-        }
-        with 0xBAw8 {
-            instruction := #Tsx
-            mode := #Implied
-        }
-        with 0x9Aw8 {
-            instruction := #Txs
-            mode := #Implied
-        }
-        with 0x18w8 {
-            instruction := #Clc
-            mode := #Implied
-        }
-        with 0x38w8 {
-            instruction := #Sec
-            mode := #Implied
-        }
-        with 0x58w8 {
-            instruction := #Cli
-            mode := #Implied
-        }
-        with 0x78w8 {
-            instruction := #Sei
-            mode := #Implied
-        }
-        with 0xB8w8 {
-            instruction := #Clv
-            mode := #Implied
-        }
-        with 0xD8w8 {
-            instruction := #Cld
-            mode := #Implied
-        }
-        with 0xF8w8 {
-            instruction := #Sed
-            mode := #Implied
-        }
-        with 0xE8w8 {
-            instruction := #Inx
-            mode := #Implied
-        }
-        with 0xC8w8 {
-            instruction := #Iny
-            mode := #Implied
-        }
-        with 0xCAw8 {
-            instruction := #Dex
-            mode := #Implied
-        }
-        with 0x88w8 {
-            instruction := #Dey
-            mode := #Implied
-        }
-        with 0xB5w8 {
-            instruction := #Lda
-            mode := #ZeroPageX
-        }
-        with 0xBDw8 {
-            instruction := #Lda
-            mode := #AbsoluteX
-        }
-        with 0xB9w8 {
-            instruction := #Lda
-            mode := #AbsoluteY
-        }
-        with 0xA1w8 {
-            instruction := #Lda
-            mode := #IndirectX
-        }
-        with 0xB1w8 {
-            instruction := #Lda
-            mode := #IndirectY
-        }
-        with 0xB6w8 {
-            instruction := #Ldx
-            mode := #ZeroPageY
-        }
-        with 0xBEw8 {
-            instruction := #Ldx
-            mode := #AbsoluteY
-        }
-        with 0xB4w8 {
-            instruction := #Ldy
-            mode := #ZeroPageX
-        }
-        with 0xBCw8 {
-            instruction := #Ldy
-            mode := #AbsoluteX
-        }
-        with 0x95w8 {
-            instruction := #Sta
-            mode := #ZeroPageX
-        }
-        with 0x9Dw8 {
-            instruction := #Sta
-            mode := #AbsoluteX
-        }
-        with 0x99w8 {
-            instruction := #Sta
-            mode := #AbsoluteY
-        }
-        with 0x81w8 {
-            instruction := #Sta
-            mode := #IndirectX
-        }
-        with 0x91w8 {
-            instruction := #Sta
-            mode := #IndirectY
-        }
-        with 0x96w8 {
-            instruction := #Stx
-            mode := #ZeroPageY
-        }
-        with 0x94w8 {
-            instruction := #Sty
-            mode := #ZeroPageX
-        }
-        with 0x10w8 {
-            instruction := #Bpl
-            mode := #Relative
-        }
-        with 0x30w8 {
-            instruction := #Bmi
-            mode := #Relative
-        }
-        with 0x50w8 {
-            instruction := #Bvc
-            mode := #Relative
-        }
-        with 0x70w8 {
-            instruction := #Bvs
-            mode := #Relative
-        }
-        with 0x90w8 {
-            instruction := #Bcc
-            mode := #Relative
-        }
-        with 0xB0w8 {
-            instruction := #Bcs
-            mode := #Relative
-        }
-        with 0xD0w8 {
-            instruction := #Bne
-            mode := #Relative
-        }
-        with 0xF0w8 {
-            instruction := #Beq
-            mode := #Relative
-        }
-        with 0x09w8 {
-            instruction := #Ora
-            mode := #Immediate
-        }
-        with 0x05w8 {
-            instruction := #Ora
-            mode := #ZeroPage
-        }
-        with 0x15w8 {
-            instruction := #Ora
-            mode := #ZeroPageX
-        }
-        with 0x0Dw8 {
-            instruction := #Ora
-            mode := #Absolute
-        }
-        with 0x1Dw8 {
-            instruction := #Ora
-            mode := #AbsoluteX
-        }
-        with 0x19w8 {
-            instruction := #Ora
-            mode := #AbsoluteY
-        }
-        with 0x01w8 {
-            instruction := #Ora
-            mode := #IndirectX
-        }
-        with 0x11w8 {
-            instruction := #Ora
-            mode := #IndirectY
-        }
-        with 0x29w8 {
-            instruction := #And
-            mode := #Immediate
-        }
-        with 0x25w8 {
-            instruction := #And
-            mode := #ZeroPage
-        }
-        with 0x35w8 {
-            instruction := #And
-            mode := #ZeroPageX
-        }
-        with 0x2Dw8 {
-            instruction := #And
-            mode := #Absolute
-        }
-        with 0x3Dw8 {
-            instruction := #And
-            mode := #AbsoluteX
-        }
-        with 0x39w8 {
-            instruction := #And
-            mode := #AbsoluteY
-        }
-        with 0x21w8 {
-            instruction := #And
-            mode := #IndirectX
-        }
-        with 0x31w8 {
-            instruction := #And
-            mode := #IndirectY
-        }
-        with 0x49w8 {
-            instruction := #Eor
-            mode := #Immediate
-        }
-        with 0x45w8 {
-            instruction := #Eor
-            mode := #ZeroPage
-        }
-        with 0x55w8 {
-            instruction := #Eor
-            mode := #ZeroPageX
-        }
-        with 0x4Dw8 {
-            instruction := #Eor
-            mode := #Absolute
-        }
-        with 0x5Dw8 {
-            instruction := #Eor
-            mode := #AbsoluteX
-        }
-        with 0x59w8 {
-            instruction := #Eor
-            mode := #AbsoluteY
-        }
-        with 0x41w8 {
-            instruction := #Eor
-            mode := #IndirectX
-        }
-        with 0x51w8 {
-            instruction := #Eor
-            mode := #IndirectY
-        }
-        with 0x69w8 {
-            instruction := #Adc
-            mode := #Immediate
-        }
-        with 0x65w8 {
-            instruction := #Adc
-            mode := #ZeroPage
-        }
-        with 0x75w8 {
-            instruction := #Adc
-            mode := #ZeroPageX
-        }
-        with 0x6Dw8 {
-            instruction := #Adc
-            mode := #Absolute
-        }
-        with 0x7Dw8 {
-            instruction := #Adc
-            mode := #AbsoluteX
-        }
-        with 0x79w8 {
-            instruction := #Adc
-            mode := #AbsoluteY
-        }
-        with 0x61w8 {
-            instruction := #Adc
-            mode := #IndirectX
-        }
-        with 0x71w8 {
-            instruction := #Adc
-            mode := #IndirectY
-        }
-        with 0xE9w8 {
-            instruction := #Sbc
-            mode := #Immediate
-        }
-        with 0xE5w8 {
-            instruction := #Sbc
-            mode := #ZeroPage
-        }
-        with 0xF5w8 {
-            instruction := #Sbc
-            mode := #ZeroPageX
-        }
-        with 0xEDw8 {
-            instruction := #Sbc
-            mode := #Absolute
-        }
-        with 0xFDw8 {
-            instruction := #Sbc
-            mode := #AbsoluteX
-        }
-        with 0xF9w8 {
-            instruction := #Sbc
-            mode := #AbsoluteY
-        }
-        with 0xE1w8 {
-            instruction := #Sbc
-            mode := #IndirectX
-        }
-        with 0xF1w8 {
-            instruction := #Sbc
-            mode := #IndirectY
-        }
-        with 0xC9w8 {
-            instruction := #Cmp
-            mode := #Immediate
-        }
-        with 0xC5w8 {
-            instruction := #Cmp
-            mode := #ZeroPage
-        }
-        with 0xD5w8 {
-            instruction := #Cmp
-            mode := #ZeroPageX
-        }
-        with 0xCDw8 {
-            instruction := #Cmp
-            mode := #Absolute
-        }
-        with 0xDDw8 {
-            instruction := #Cmp
-            mode := #AbsoluteX
-        }
-        with 0xD9w8 {
-            instruction := #Cmp
-            mode := #AbsoluteY
-        }
-        with 0xC1w8 {
-            instruction := #Cmp
-            mode := #IndirectX
-        }
-        with 0xD1w8 {
-            instruction := #Cmp
-            mode := #IndirectY
-        }
-        with 0xE0w8 {
-            instruction := #Cpx
-            mode := #Immediate
-        }
-        with 0xE4w8 {
-            instruction := #Cpx
-            mode := #ZeroPage
-        }
-        with 0xECw8 {
-            instruction := #Cpx
-            mode := #Absolute
-        }
-        with 0xC0w8 {
-            instruction := #Cpy
-            mode := #Immediate
-        }
-        with 0xC4w8 {
-            instruction := #Cpy
-            mode := #ZeroPage
-        }
-        with 0xCCw8 {
-            instruction := #Cpy
-            mode := #Absolute
-        }
-        with 0x24w8 {
-            instruction := #Bit
-            mode := #ZeroPage
-        }
-        with 0x2Cw8 {
-            instruction := #Bit
-            mode := #Absolute
-        }
-        with 0x00w8 {
-            instruction := #Brk
-            mode := #Implied
-        }
-        with 0x40w8 {
-            instruction := #Rti
-            mode := #Implied
-        }
-        with 0x0Aw8 {
-            instruction := #Asl
-            mode := #Accumulator
-        }
-        with 0x06w8 {
-            instruction := #Asl
-            mode := #ZeroPage
-        }
-        with 0x16w8 {
-            instruction := #Asl
-            mode := #ZeroPageX
-        }
-        with 0x0Ew8 {
-            instruction := #Asl
-            mode := #Absolute
-        }
-        with 0x1Ew8 {
-            instruction := #Asl
-            mode := #AbsoluteX
-        }
-        with 0x4Aw8 {
-            instruction := #Lsr
-            mode := #Accumulator
-        }
-        with 0x46w8 {
-            instruction := #Lsr
-            mode := #ZeroPage
-        }
-        with 0x56w8 {
-            instruction := #Lsr
-            mode := #ZeroPageX
-        }
-        with 0x4Ew8 {
-            instruction := #Lsr
-            mode := #Absolute
-        }
-        with 0x5Ew8 {
-            instruction := #Lsr
-            mode := #AbsoluteX
-        }
-        with 0x2Aw8 {
-            instruction := #Rol
-            mode := #Accumulator
-        }
-        with 0x26w8 {
-            instruction := #Rol
-            mode := #ZeroPage
-        }
-        with 0x36w8 {
-            instruction := #Rol
-            mode := #ZeroPageX
-        }
-        with 0x2Ew8 {
-            instruction := #Rol
-            mode := #Absolute
-        }
-        with 0x3Ew8 {
-            instruction := #Rol
-            mode := #AbsoluteX
-        }
-        with 0x6Aw8 {
-            instruction := #Ror
-            mode := #Accumulator
-        }
-        with 0x66w8 {
-            instruction := #Ror
-            mode := #ZeroPage
-        }
-        with 0x76w8 {
-            instruction := #Ror
-            mode := #ZeroPageX
-        }
-        with 0x6Ew8 {
-            instruction := #Ror
-            mode := #Absolute
-        }
-        with 0x7Ew8 {
-            instruction := #Ror
-            mode := #AbsoluteX
-        }
-        with 0xE6w8 {
-            instruction := #Inc
-            mode := #ZeroPage
-        }
-        with 0xF6w8 {
-            instruction := #Inc
-            mode := #ZeroPageX
-        }
-        with 0xEEw8 {
-            instruction := #Inc
-            mode := #Absolute
-        }
-        with 0xFEw8 {
-            instruction := #Inc
-            mode := #AbsoluteX
-        }
-        with 0xC6w8 {
-            instruction := #Dec
-            mode := #ZeroPage
-        }
-        with 0xD6w8 {
-            instruction := #Dec
-            mode := #ZeroPageX
-        }
-        with 0xCEw8 {
-            instruction := #Dec
-            mode := #Absolute
-        }
-        with 0xDEw8 {
-            instruction := #Dec
-            mode := #AbsoluteX
-        }
-        with 0x48w8 {
-            instruction := #Pha
-            mode := #Implied
-        }
-        with 0x68w8 {
-            instruction := #Pla
-            mode := #Implied
-        }
-        with 0x08w8 {
-            instruction := #Php
-            mode := #Implied
-        }
-        with 0x28w8 {
-            instruction := #Plp
-            mode := #Implied
-        }
-        with 0x4Cw8 {
-            instruction := #Jmp
-            mode := #Absolute
-        }
-        with 0x6Cw8 {
-            instruction := #Jmp
-            mode := #Indirect
-        }
-        with 0x20w8 {
-            instruction := #Jsr
-            mode := #Absolute
-        }
-        with 0x60w8 {
-            instruction := #Rts
-            mode := #Implied
-        }
-        with 0xEAw8 {
-            instruction := #Nop
-            mode := #Implied
-        }
-        // Unknown opcodes act as one-cycle NOPs.
-        else {
-            instruction := #Nop
-            mode := #Implied
-        }
+    mod decoder of decode::Decoder {
+        it.decode_opcode := decode_opcode
+        instruction := it.instruction
+        mode := it.mode
     }
 
-    wire mode : types::AddressingMode
 
     // -- Execution gating --
 
@@ -1285,14 +693,6 @@ pub mod Core {
         it := operand_class != #None
     }
 
-    //> The operand byte is a relative branch offset.
-    wire mode_relative : Bit {
-        it := match mode {
-            with #Relative => true
-            else => false
-        }
-    }
-
     //> The branch instruction would transfer control.
     wire branch_taken : Bit {
         it := match instruction {
@@ -1316,7 +716,7 @@ pub mod Core {
     //> A memory operand is being consumed this cycle.
     wire memory_operand : Bit {
         it := match state {
-            with @Access(_) => reads_operand
+            with @Access(?) => reads_operand
             else => false
         }
     }
@@ -1374,16 +774,23 @@ pub mod Core {
         }
     }
 
+    //> The current instruction is a shift (accumulator or RMW form).
+    wire is_shift : Bit {
+        it := match instruction {
+            with #Asl => true
+            with #Lsr => true
+            with #Rol => true
+            with #Ror => true
+            else => false
+        }
+    }
+
     //> The current instruction is a memory read-modify-write.
     wire is_rmw : Bit {
         it := match instruction {
-            with #Asl => mode != #Accumulator
-            with #Lsr => mode != #Accumulator
-            with #Rol => mode != #Accumulator
-            with #Ror => mode != #Accumulator
             with #Inc => mode != #Accumulator
             with #Dec => mode != #Accumulator
-            else => false
+            else => is_shift && mode != #Accumulator
         }
     }
 
@@ -1398,15 +805,42 @@ pub mod Core {
     // -- Results --
 
     //> The current value of the register that write_reg targets this
-    //> cycle (the A case is unused but keeps the mux total).
+    //> cycle. Only the index-register inc/dec cases read it.
     wire write_reg_value : Word[8] {
         it := match write_reg {
-            with @Valid(which) => match which {
-                with #A => a
+            with @Valid(action) => match action {
                 with #X => x
                 with #Y => y
+                else => dontcare
             }
             with @Invalid() => dontcare
+        }
+    }
+
+    //> The destination register of a transfer: TXA/TYA write the
+    //> accumulator, the others write an index register. @Invalid
+    //> when the current instruction is not a transfer.
+    wire transfer_dest : Valid[WriteReg] {
+        it := match instruction {
+            with #Tax => @Valid(#X)
+            with #Tay => @Valid(#Y)
+            with #Txa => @Valid(#A)
+            with #Tya => @Valid(#A)
+            with #Tsx => @Valid(#X)
+            else => @Invalid()
+        }
+    }
+
+    //> The value a load or transfer writes: the transfer's source
+    //> register, or the bus operand for LDA/LDX/LDY/PLA.
+    wire load_or_transfer_value : Word[8] {
+        it := match instruction {
+            with #Tax => a
+            with #Tay => a
+            with #Txa => x
+            with #Tya => y
+            with #Tsx => sp
+            else => busif.data
         }
     }
 
@@ -1417,30 +851,25 @@ pub mod Core {
     wire result_reg : Word[8] {
         it := match write_reg {
             with @Invalid() => dontcare
-            with @Valid(which) => match which {
+            with @Valid(action) => match action {
                 with #A => match instruction {
                     with #Ora => math.result
                     with #And => math.result
                     with #Eor => math.result
                     with #Adc => math.result
                     with #Sbc => math.result
-                    with #Asl => word(a[7..0], 0w1)
-                    with #Lsr => word(0w1, a[8..1])
-                    with #Rol => word(a[7..0], flag_c)
-                    with #Ror => word(flag_c, a[8..1])
-                    with #Txa => x
-                    with #Tya => y
-                    else => busif.data
+                    with #Asl => shift_result
+                    with #Lsr => shift_result
+                    with #Rol => shift_result
+                    with #Ror => shift_result
+                    else => load_or_transfer_value
                 }
-                else => match instruction {
-                    with #Tax => a
-                    with #Tay => a
-                    with #Tsx => sp
+                else match instruction {
                     with #Inx => write_reg_value + 1w8
                     with #Iny => write_reg_value + 1w8
                     with #Dex => write_reg_value - 1w8
                     with #Dey => write_reg_value - 1w8
-                    else => busif.data
+                    else => load_or_transfer_value
                 }
             }
         }
@@ -1449,12 +878,32 @@ pub mod Core {
     //> The RMW value to write back.
     wire rmw_result : Word[8] {
         it := match instruction {
-            with #Asl => word(operand_latch[7..0], 0w1)
-            with #Lsr => word(0w1, operand_latch[8..1])
-            with #Rol => word(operand_latch[7..0], flag_c)
-            with #Ror => word(flag_c, operand_latch[8..1])
+            with #Asl => shift_result
+            with #Lsr => shift_result
+            with #Rol => shift_result
+            with #Ror => shift_result
             with #Inc => operand_latch + 1w8
             with #Dec => operand_latch - 1w8
+            else => dontcare
+        }
+    }
+
+    //> The value a shift operates on this cycle: the accumulator in
+    //> accumulator mode, the latched operand for read-modify-write.
+    wire shift_input : Word[8] {
+        it := if {
+            when mode == #Accumulator => a
+            else => operand_latch
+        }
+    }
+
+    //> The result of the current shift.
+    wire shift_result : Word[8] {
+        it := match instruction {
+            with #Asl => word(shift_input[7..0], 0w1)
+            with #Lsr => word(0w1, shift_input[8..1])
+            with #Rol => word(shift_input[7..0], flag_c)
+            with #Ror => word(flag_c, shift_input[8..1])
             else => dontcare
         }
     }
@@ -1462,36 +911,41 @@ pub mod Core {
     //> The carry produced by a shift (RMW or accumulator mode).
     wire shift_carry : Bit {
         it := match instruction {
-            with #Asl => operand_latch[7]
-            with #Rol => operand_latch[7]
-            with #Lsr => operand_latch[0]
-            with #Ror => operand_latch[0]
+            with #Asl => shift_input[7]
+            with #Rol => shift_input[7]
+            with #Lsr => shift_input[0]
+            with #Ror => shift_input[0]
             else => flag_c
         }
     }
 
-    //> The carry produced by an accumulator-mode shift.
-    wire acc_shift_carry : Bit {
+    //> The value a store cycle writes: STA/STX/STY store a register;
+    //> every other instruction stores nothing.
+    wire store_value : Valid[Word[8]] {
         it := match instruction {
-            with #Asl => a[7]
-            with #Rol => a[7]
-            with #Lsr => a[0]
-            with #Ror => a[0]
-            else => flag_c
-        }
-    }
-
-    //> Value stored by STA/STX/STY.
-    wire store_value : Word[8] {
-        it := match instruction {
-            with #Sta => a
-            with #Stx => x
-            with #Sty => y
-            else => dontcare
+            with #Sta => @Valid(a)
+            with #Stx => @Valid(x)
+            with #Sty => @Valid(y)
+            else => @Invalid()
         }
     }
 
     // -- Register writes --
+
+    //> Which register an operand-consuming cycle writes: loads take
+    //> their destination register, ALU ops write the accumulator.
+    wire operand_write_reg : Valid[WriteReg] {
+        it := match operand_class {
+            with #Load => match instruction {
+                with #Lda => @Valid(#A)
+                with #Ldx => @Valid(#X)
+                with #Ldy => @Valid(#Y)
+                else => @Invalid()
+            }
+            with #Alu => @Valid(#A)
+            else => @Invalid()
+        }
+    }
 
     //> Which register (if any) the current instruction's data path
     //> updates this cycle: loads, ALU ops, transfers, inc/dec, PLA,
@@ -1503,52 +957,26 @@ pub mod Core {
             // accumulator-mode shifts write the accumulator (#Accumulator
             // mode is only ever decoded for the shifts).
             with @FetchOpcode() => match mode {
-                with #Accumulator => match instruction {
-                    with #Asl => @Valid(#A)
-                    with #Lsr => @Valid(#A)
-                    with #Rol => @Valid(#A)
-                    with #Ror => @Valid(#A)
+                with #Accumulator => if {
+                    when is_shift => @Valid(#A)
                     else => @Invalid()
                 }
-                else => match instruction {
-                    with #Tax => @Valid(#X)
-                    with #Tay => @Valid(#Y)
-                    with #Txa => @Valid(#A)
-                    with #Tya => @Valid(#A)
-                    with #Tsx => @Valid(#X)
+                else match instruction {
                     with #Inx => @Valid(#X)
                     with #Iny => @Valid(#Y)
                     with #Dex => @Valid(#X)
                     with #Dey => @Valid(#Y)
-                    else => @Invalid()
+                    else => transfer_dest
                 }
             }
             // Immediate operands are consumed on the fetch cycle.
             with @FetchOperand() => if {
-                when mode == #Immediate => match operand_class {
-                    with #Load => match instruction {
-                        with #Lda => @Valid(#A)
-                        with #Ldx => @Valid(#X)
-                        with #Ldy => @Valid(#Y)
-                        else => @Invalid()
-                    }
-                    with #Alu => @Valid(#A)
-                    else => @Invalid()
-                }
+                when mode == #Immediate => operand_write_reg
                 else => @Invalid()
             }
             // Memory operands are consumed on the access cycle.
-            with @Access(_) => if {
-                when reads_operand => match operand_class {
-                    with #Load => match instruction {
-                        with #Lda => @Valid(#A)
-                        with #Ldx => @Valid(#X)
-                        with #Ldy => @Valid(#Y)
-                        else => @Invalid()
-                    }
-                    with #Alu => @Valid(#A)
-                    else => @Invalid()
-                }
+            with @Access(?) => if {
+                when reads_operand => operand_write_reg
                 else => @Invalid()
             }
             with @PullAccumulator() => @Valid(#A)
@@ -1561,7 +989,7 @@ pub mod Core {
     //> own sources (and Cmp/Cpx/Cpy update flags without a write).
     wire nz_write : Bit {
         it := match write_reg {
-            with @Valid(_) => true
+            with @Valid(?) => true
             else => alu_operand || is_writing_modified
         }
     }
@@ -1581,22 +1009,17 @@ pub mod Core {
         it := match state {
             with @FetchOpcode() => pc
             with @FetchOperand() => pc
-            with @FetchLow() => pc
-            with @FetchHigh() => pc
+            with @FetchAddr(?) => pc
             with @Access(addr) => addr
-            with @WriteModified(addr) => addr
+            with @WriteBack(addr) => addr
             with @PushValue() => stack_push_addr
-            with @PushPcHigh(_) => stack_push_addr
-            with @PushPcLow(_) => stack_push_addr
-            with @PushStatusInterrupt(_) => stack_push_addr
+            with @PushPc(?, ?) => stack_push_addr
+            with @PushStatusInterrupt(?) => stack_push_addr
             with @PullAccumulator() => stack_pull_addr
             with @PullProcessorStatus() => stack_pull_addr
-            with @PullPcLow() => stack_pull_addr
-            with @PullPcHigh() => stack_pull_addr
-            with @ReadPointerLow(addr) => addr
-            with @ReadPointerHigh(addr) => addr
-            with @FetchVectorLow(addr) => addr
-            with @FetchVectorHigh(addr) => addr
+            with @PullPc(?) => stack_pull_addr
+            with @ReadPointer(addr, ?) => addr
+            with @FetchVector(?, addr, ?) => addr
         }
     }
 
@@ -1620,7 +1043,6 @@ pub mod Core {
 
     reg nmi_prev : Bit
     reg nmi_pending : Bit
-    reg serving_nmi : Bit
 
     reg operand_latch : Word[8]
 
