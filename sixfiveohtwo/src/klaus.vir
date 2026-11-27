@@ -1,0 +1,319 @@
+//! The Klaus Dormann 6502 functional-test subsystem.
+//!
+//! A self-contained 6502 computer whose whole job is to run the Klaus
+//! Dormann functional test to completion and report the verdict
+//! through the virt board's `exit` port:
+//!
+//! - exit code 0: the test reached its success self-loop at $3469.
+//! - exit code 1: the cycle budget expired without reaching it; the
+//!   last bus address (the presumed trap site) is streamed on the
+//!   `debug` port as `TRAP=XXXX` before exiting.
+//!
+//! The memory contract the test assumes is honored exactly:
+//!
+//! - The full 64K image (`klaus/6502_functional_test.bin`) is loaded
+//!   at $0000 into a flat, uniform 64K RAM -- code, data, and trap
+//!   vectors are all pre-placed at their absolute addresses, and
+//!   everything (including the code segment, which the test
+//!   self-modifies) is writable.
+//! - No I/O, no peripherals, no interrupts: irq/nmi idle inactive,
+//!   and with `report = 0` all failures surface as self-loop traps,
+//!   so "run to completion" means "run until the CPU parks".
+//! - The one monitor service the test expects -- being started at
+//!   the code segment $0400 -- is provided by patching reads of the
+//!   reset vector $FFFC/$FFFD to $00/$04, standing in for the
+//!   monitor that would otherwise load the image and jump there.
+
+import core
+import virt
+
+//> The Klaus Dormann functional-test gate for the virtual FPGA.
+pub mod Klaus for virt::Virt {
+    incoming clock : Clock
+
+    //> The gate verdict: @Valid(0) on success, @Valid(1) on timeout
+    //> (after streaming the trap report on debug).
+    outgoing exit : Valid[Word[8]] {
+        it := computer.exit
+    }
+
+    //> On timeout, streams `TRAP=XXXX\n` (the parked bus address)
+    //> to stderr, one character per cycle; @Invalid otherwise.
+    outgoing debug : Valid[Word[8]] {
+        it := computer.debug
+    }
+
+    //> Power-on reset: holds the computer in reset for the first 15
+    //> cycles.
+    mod por of Por {
+        it.clock := clock
+    }
+
+    //> The computer under test.
+    mod computer of KlausComputer {
+        it.clock := clock
+        it.reset := por.reset
+    }
+}
+
+//> Power-on reset: holds `reset` asserted for the first 15 cycles
+//> after simulation start, then releases it.
+mod Por {
+    incoming clock : Clock
+
+    //> Asserted for the first 15 cycles, then released.
+    outgoing reset : Bit {
+        it := !done
+    }
+
+    //> Counts up to its terminal value while `done` is clear.
+    reg count : Word[4] {
+        initial it <= 0w4
+        if {
+            when !done {
+                it <= it + 1w4
+            }
+        }
+    }
+
+    wire done : Bit {
+        it := count == 0xFw4
+    }
+}
+
+//> The Klaus computer: the 6502 core, the 64K test RAM, and the
+//> pass/fail gate, on one bus.
+mod KlausComputer {
+    incoming clock : Clock
+    incoming reset : Bit
+
+    //> The gate verdict, from the monitor.
+    outgoing exit : Valid[Word[8]] {
+        it := monitor.exit
+    }
+
+    //> The timeout trap report, from the monitor.
+    outgoing debug : Valid[Word[8]] {
+        it := monitor.debug
+    }
+
+    //> The 6502 under test. The test needs no external interrupts;
+    //> with report = 0 its BRK/RTI tests are self-contained behind
+    //> the image's own $FFFE vector.
+    mod cpu of core::Core {
+        it.clock := clock
+        it.reset := reset
+        it.irq_n := true
+        it.nmi_n := true
+    }
+
+    //> The 64K test memory.
+    mod ram of KlausRam {
+        it.clock        := clock
+        it.addr         := cpu.busif.addr
+        it.write_data   := write_byte
+        it.write_enable := write_enable
+    }
+
+    //> The pass/fail gate.
+    mod monitor of KlausMonitor {
+        it.clock    := clock
+        it.running  := !reset
+        it.bus_addr := cpu.busif.addr
+    }
+
+    // The CPU's read data: the RAM, with the reset vector
+    // redirected to the test's entry point.
+    cpu.busif.data := read_data
+
+    //> The byte being written (0 when reading).
+    wire write_byte : Word[8] {
+        it := match cpu.busif.write {
+            with @Valid(byte) => byte
+            with @Invalid() => 0w8
+        }
+    }
+
+    //> A store commits to the RAM this cycle.
+    wire write_enable : Bit {
+        it := match cpu.busif.write {
+            with @Valid(?) => true
+            with @Invalid() => false
+        }
+    }
+
+    //> Bus reads, with the reset vector redirected to $0400: the
+    //> image's own $FFFC/$FFFD contents ($A3/$37, the res_trap
+    //> self-loop) are never needed, since the monitor contract has
+    //> the test start at the code segment instead. No other address
+    //> is touched by the patch, so the image's $FFFE/$FFFF IRQ/BRK
+    //> vector stays live for the test's BRK/RTI sections.
+    wire read_data : Word[8] {
+        it := if {
+            when cpu.busif.addr == 0xFFFCw16 => 0x00w8
+            when cpu.busif.addr == 0xFFFDw16 => 0x04w8
+            else => ram.data
+        }
+    }
+}
+
+//> The 64K memory the Klaus test runs in: a flat, uniform RAM with
+//> the entire test image preloaded from address $0000.
+//>
+//> The test requires every byte to be writable RAM (it self-modifies
+//> its own code segment), so there is no ROM, no I/O region, and no
+//> unmapped space anywhere in the 64K.
+//>
+//> The read is registered -- the byte at `addr` as of the previous
+//> clock edge -- matching the Core's two-cycle bus protocol.
+mod KlausRam {
+    incoming clock : Clock
+    incoming addr         : Word[16]
+    incoming write_data   : Word[8]
+    incoming write_enable : Bit
+
+    //> The byte at `addr` as of the previous clock edge.
+    outgoing reg data : Word[8] {
+        initial it <= 0w8
+        it <= mem[dyn addr]
+    }
+
+    //> The complete 64K Klaus image, loaded verbatim from the raw
+    //> binary (one byte per Word[8] word, covering $0000-$FFFF).
+    @image("klaus/6502_functional_test.bin")
+    memory mem[65536] : Word[8] {
+        if {
+            when write_enable {
+                it[dyn addr] <= write_data
+            }
+        }
+    }
+}
+
+//> The pass/fail gate for the Klaus run.
+//>
+//> With `report = 0`, every Klaus trap -- success or failure -- is a
+//> self-loop, so the verdict is read off where the CPU parks:
+//>
+//> - Success parks in the `jmp $3469` success loop, whose bus
+//>   traffic keeps revisiting address $3469 forever. Seeing enough
+//>   consecutive visits (something the running test never does --
+//>   $3469 is terminal code, and the test's data accesses stay in
+//>   zero page, the data segment, and the stack) is the pass.
+//> - Any other park is a failure; a parked PC is unobservable
+//>   except by timeout, so failure is declared when the cycle
+//>   budget expires. The budget is ~2.6x the reference run's
+//>   76,758,978 cycles. On timeout the last bus address -- the
+//>   presumed trap site -- is streamed on `debug` as `TRAP=XXXX`
+//>   before exiting nonzero.
+mod KlausMonitor {
+    incoming clock : Clock
+
+    //> Reset released: the gate clock is running.
+    incoming running : Bit
+
+    //> The bus address the CPU is driving this cycle.
+    incoming bus_addr : Word[16]
+
+    //> @Valid(0) on success; @Valid(1) once the timeout trap
+    //> report has finished streaming; @Invalid while running.
+    outgoing exit : Valid[Word[8]] {
+        it := if {
+            when pass => @Valid(0w8)
+            when report_done => @Valid(1w8)
+            else => @Invalid()
+        }
+    }
+
+    //> The trap report character of the current cycle while the
+    //> timeout report is streaming; @Invalid otherwise.
+    outgoing debug : Valid[Word[8]] {
+        it := if {
+            when timed_out && !report_done => @Valid(report_ascii)
+            else => @Invalid()
+        }
+    }
+
+    //> The bus address as of the previous clock edge. All monitor
+    //> logic reads this register rather than the live bus, keeping
+    //> the monitor off the bus's combinational path entirely.
+    reg seen_addr : Word[16] {
+        initial it <= 0w16
+        it <= bus_addr
+    }
+
+    //> Clock cycles since reset released (frozen at the verdict).
+    reg age : Word[32] {
+        initial it <= 0w32
+        if {
+            when running && !finished {
+                it <= it + 1w32
+            }
+        }
+    }
+
+    //> Cycles the bus has sat on the success address $3469.
+    reg pass_visits : Word[8] {
+        initial it <= 0w8
+        if {
+            when running && !finished && seen_addr == 0x3469w16 {
+                it <= it + 1w8
+            }
+        }
+    }
+
+    //> The success loop has been revisited enough to be a park.
+    wire pass : Bit {
+        it := pass_visits == 12w8
+    }
+
+    //> The cycle budget is spent without a verdict.
+    wire timed_out : Bit {
+        it := age == 0x0C000000w32
+    }
+
+    wire finished : Bit {
+        it := pass || timed_out
+    }
+
+    //> Which report character is on the wire this cycle (0-9).
+    reg report_step : Word[4] {
+        initial it <= 0w4
+        if {
+            when timed_out && !report_done {
+                it <= it + 1w4
+            }
+        }
+    }
+
+    //> The trap report has fully streamed.
+    wire report_done : Bit {
+        it := report_step == 10w4
+    }
+
+    //> The hex nibble of `seen_addr` being reported this cycle
+    //> (steps 5-8, most significant first).
+    wire report_nibble : Word[4] {
+        it := match report_step {
+            with 5w4 => seen_addr[16..12]
+            with 6w4 => seen_addr[12..8]
+            with 7w4 => seen_addr[8..4]
+            with 8w4 => seen_addr[4..0]
+            else => 0w4
+        }
+    }
+
+    //> The ASCII byte being reported this cycle: the `TRAP=`
+    //> prefix, the four hex digits, then a newline.
+    wire report_ascii : Word[8] {
+        it := match report_step {
+            with 0w4 => 0x54 // 'T'
+            with 1w4 => 0x52 // 'R'
+            with 2w4 => 0x41 // 'A'
+            with 3w4 => 0x50 // 'P'
+            with 4w4 => 0x3D // '='
+            with 9w4 => 0x0A // newline
+            else => word(0w4, report_nibble) + mux(report_nibble < 0x0Aw4, 0x30w8, 0x37w8)
+        }
+    }
+}
