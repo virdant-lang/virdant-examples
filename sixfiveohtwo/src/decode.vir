@@ -1,619 +1,308 @@
 import types
 
+//> Bit-sliced 6502 opcode decoder.
+//>
+//> Every opcode factors as `aaa bbb cc`:
+//>
+//>     cc  = instruction group (01: ALU, 10: shift/RMW, 00: control)
+//>     bbb = addressing mode within the group
+//>     aaa = instruction within the group
+//>
+//> The cc=01 ALU group is a perfect 8x8 grid; cc=10 is a grid over the
+//> zp/abs columns with the xA single-byte column wedged into bb=2; and
+//> cc=00 is the irregular control group, structured as one small table
+//> per column. Every invalid (aaa, bbb) cell decodes to #Nop with
+//> #Implied mode, matching the old flat table's unknown-opcode
+//> behavior.
 pub mod Decoder {
-    outgoing instruction : types::Instruction dependson decode_opcode
-    outgoing mode : types::AddressingMode dependson decode_opcode
+    outgoing instruction : types::Instruction dependson decode_opcode {
+        it := decoded_instruction
+    }
+    outgoing mode : types::AddressingMode dependson decode_opcode {
+        it := decoded_mode
+    }
 
-    incoming decode_opcode : Word[8] {
-        match it {
-            with 0xA9w8 {
-                instruction := #Lda
-                mode := #Immediate
-            }
-            with 0xA5w8 {
-                instruction := #Lda
-                mode := #ZeroPage
-            }
-            with 0xADw8 {
-                instruction := #Lda
-                mode := #Absolute
-            }
-            with 0xA2w8 {
-                instruction := #Ldx
-                mode := #Immediate
-            }
-            with 0xA6w8 {
-                instruction := #Ldx
-                mode := #ZeroPage
-            }
-            with 0xAEw8 {
-                instruction := #Ldx
-                mode := #Absolute
-            }
-            with 0xA0w8 {
-                instruction := #Ldy
-                mode := #Immediate
-            }
-            with 0xA4w8 {
-                instruction := #Ldy
-                mode := #ZeroPage
-            }
-            with 0xACw8 {
-                instruction := #Ldy
-                mode := #Absolute
-            }
-            with 0x85w8 {
-                instruction := #Sta
-                mode := #ZeroPage
-            }
-            with 0x8Dw8 {
-                instruction := #Sta
-                mode := #Absolute
-            }
-            with 0x86w8 {
-                instruction := #Stx
-                mode := #ZeroPage
-            }
-            with 0x8Ew8 {
-                instruction := #Stx
-                mode := #Absolute
-            }
-            with 0x84w8 {
-                instruction := #Sty
-                mode := #ZeroPage
-            }
-            with 0x8Cw8 {
-                instruction := #Sty
-                mode := #Absolute
-            }
-            with 0xAAw8 {
-                instruction := #Tax
-                mode := #Implied
-            }
-            with 0xA8w8 {
-                instruction := #Tay
-                mode := #Implied
-            }
-            with 0x8Aw8 {
-                instruction := #Txa
-                mode := #Implied
-            }
-            with 0x98w8 {
-                instruction := #Tya
-                mode := #Implied
-            }
-            with 0xBAw8 {
-                instruction := #Tsx
-                mode := #Implied
-            }
-            with 0x9Aw8 {
-                instruction := #Txs
-                mode := #Implied
-            }
-            with 0x18w8 {
-                instruction := #Clc
-                mode := #Implied
-            }
-            with 0x38w8 {
-                instruction := #Sec
-                mode := #Implied
-            }
-            with 0x58w8 {
-                instruction := #Cli
-                mode := #Implied
-            }
-            with 0x78w8 {
-                instruction := #Sei
-                mode := #Implied
-            }
-            with 0xB8w8 {
-                instruction := #Clv
-                mode := #Implied
-            }
-            with 0xD8w8 {
-                instruction := #Cld
-                mode := #Implied
-            }
-            with 0xF8w8 {
-                instruction := #Sed
-                mode := #Implied
-            }
-            with 0xE8w8 {
-                instruction := #Inx
-                mode := #Implied
-            }
-            with 0xC8w8 {
-                instruction := #Iny
-                mode := #Implied
-            }
-            with 0xCAw8 {
-                instruction := #Dex
-                mode := #Implied
-            }
-            with 0x88w8 {
-                instruction := #Dey
-                mode := #Implied
-            }
-            with 0xB5w8 {
-                instruction := #Lda
-                mode := #ZeroPageX
-            }
-            with 0xBDw8 {
-                instruction := #Lda
-                mode := #AbsoluteX
-            }
-            with 0xB9w8 {
-                instruction := #Lda
-                mode := #AbsoluteY
-            }
-            with 0xA1w8 {
-                instruction := #Lda
-                mode := #IndirectX
-            }
-            with 0xB1w8 {
-                instruction := #Lda
-                mode := #IndirectY
-            }
-            with 0xB6w8 {
-                instruction := #Ldx
-                mode := #ZeroPageY
-            }
-            with 0xBEw8 {
-                instruction := #Ldx
-                mode := #AbsoluteY
-            }
-            with 0xB4w8 {
-                instruction := #Ldy
-                mode := #ZeroPageX
-            }
-            with 0xBCw8 {
-                instruction := #Ldy
-                mode := #AbsoluteX
-            }
-            with 0x95w8 {
-                instruction := #Sta
-                mode := #ZeroPageX
-            }
-            with 0x9Dw8 {
-                instruction := #Sta
-                mode := #AbsoluteX
-            }
-            with 0x99w8 {
-                instruction := #Sta
-                mode := #AbsoluteY
-            }
-            with 0x81w8 {
-                instruction := #Sta
-                mode := #IndirectX
-            }
-            with 0x91w8 {
-                instruction := #Sta
-                mode := #IndirectY
-            }
-            with 0x96w8 {
-                instruction := #Stx
-                mode := #ZeroPageY
-            }
-            with 0x94w8 {
-                instruction := #Sty
-                mode := #ZeroPageX
-            }
-            with 0x10w8 {
-                instruction := #Bpl
-                mode := #Relative
-            }
-            with 0x30w8 {
-                instruction := #Bmi
-                mode := #Relative
-            }
-            with 0x50w8 {
-                instruction := #Bvc
-                mode := #Relative
-            }
-            with 0x70w8 {
-                instruction := #Bvs
-                mode := #Relative
-            }
-            with 0x90w8 {
-                instruction := #Bcc
-                mode := #Relative
-            }
-            with 0xB0w8 {
-                instruction := #Bcs
-                mode := #Relative
-            }
-            with 0xD0w8 {
-                instruction := #Bne
-                mode := #Relative
-            }
-            with 0xF0w8 {
-                instruction := #Beq
-                mode := #Relative
-            }
-            with 0x09w8 {
-                instruction := #Ora
-                mode := #Immediate
-            }
-            with 0x05w8 {
-                instruction := #Ora
-                mode := #ZeroPage
-            }
-            with 0x15w8 {
-                instruction := #Ora
-                mode := #ZeroPageX
-            }
-            with 0x0Dw8 {
-                instruction := #Ora
-                mode := #Absolute
-            }
-            with 0x1Dw8 {
-                instruction := #Ora
-                mode := #AbsoluteX
-            }
-            with 0x19w8 {
-                instruction := #Ora
-                mode := #AbsoluteY
-            }
-            with 0x01w8 {
-                instruction := #Ora
-                mode := #IndirectX
-            }
-            with 0x11w8 {
-                instruction := #Ora
-                mode := #IndirectY
-            }
-            with 0x29w8 {
-                instruction := #And
-                mode := #Immediate
-            }
-            with 0x25w8 {
-                instruction := #And
-                mode := #ZeroPage
-            }
-            with 0x35w8 {
-                instruction := #And
-                mode := #ZeroPageX
-            }
-            with 0x2Dw8 {
-                instruction := #And
-                mode := #Absolute
-            }
-            with 0x3Dw8 {
-                instruction := #And
-                mode := #AbsoluteX
-            }
-            with 0x39w8 {
-                instruction := #And
-                mode := #AbsoluteY
-            }
-            with 0x21w8 {
-                instruction := #And
-                mode := #IndirectX
-            }
-            with 0x31w8 {
-                instruction := #And
-                mode := #IndirectY
-            }
-            with 0x49w8 {
-                instruction := #Eor
-                mode := #Immediate
-            }
-            with 0x45w8 {
-                instruction := #Eor
-                mode := #ZeroPage
-            }
-            with 0x55w8 {
-                instruction := #Eor
-                mode := #ZeroPageX
-            }
-            with 0x4Dw8 {
-                instruction := #Eor
-                mode := #Absolute
-            }
-            with 0x5Dw8 {
-                instruction := #Eor
-                mode := #AbsoluteX
-            }
-            with 0x59w8 {
-                instruction := #Eor
-                mode := #AbsoluteY
-            }
-            with 0x41w8 {
-                instruction := #Eor
-                mode := #IndirectX
-            }
-            with 0x51w8 {
-                instruction := #Eor
-                mode := #IndirectY
-            }
-            with 0x69w8 {
-                instruction := #Adc
-                mode := #Immediate
-            }
-            with 0x65w8 {
-                instruction := #Adc
-                mode := #ZeroPage
-            }
-            with 0x75w8 {
-                instruction := #Adc
-                mode := #ZeroPageX
-            }
-            with 0x6Dw8 {
-                instruction := #Adc
-                mode := #Absolute
-            }
-            with 0x7Dw8 {
-                instruction := #Adc
-                mode := #AbsoluteX
-            }
-            with 0x79w8 {
-                instruction := #Adc
-                mode := #AbsoluteY
-            }
-            with 0x61w8 {
-                instruction := #Adc
-                mode := #IndirectX
-            }
-            with 0x71w8 {
-                instruction := #Adc
-                mode := #IndirectY
-            }
-            with 0xE9w8 {
-                instruction := #Sbc
-                mode := #Immediate
-            }
-            with 0xE5w8 {
-                instruction := #Sbc
-                mode := #ZeroPage
-            }
-            with 0xF5w8 {
-                instruction := #Sbc
-                mode := #ZeroPageX
-            }
-            with 0xEDw8 {
-                instruction := #Sbc
-                mode := #Absolute
-            }
-            with 0xFDw8 {
-                instruction := #Sbc
-                mode := #AbsoluteX
-            }
-            with 0xF9w8 {
-                instruction := #Sbc
-                mode := #AbsoluteY
-            }
-            with 0xE1w8 {
-                instruction := #Sbc
-                mode := #IndirectX
-            }
-            with 0xF1w8 {
-                instruction := #Sbc
-                mode := #IndirectY
-            }
-            with 0xC9w8 {
-                instruction := #Cmp
-                mode := #Immediate
-            }
-            with 0xC5w8 {
-                instruction := #Cmp
-                mode := #ZeroPage
-            }
-            with 0xD5w8 {
-                instruction := #Cmp
-                mode := #ZeroPageX
-            }
-            with 0xCDw8 {
-                instruction := #Cmp
-                mode := #Absolute
-            }
-            with 0xDDw8 {
-                instruction := #Cmp
-                mode := #AbsoluteX
-            }
-            with 0xD9w8 {
-                instruction := #Cmp
-                mode := #AbsoluteY
-            }
-            with 0xC1w8 {
-                instruction := #Cmp
-                mode := #IndirectX
-            }
-            with 0xD1w8 {
-                instruction := #Cmp
-                mode := #IndirectY
-            }
-            with 0xE0w8 {
-                instruction := #Cpx
-                mode := #Immediate
-            }
-            with 0xE4w8 {
-                instruction := #Cpx
-                mode := #ZeroPage
-            }
-            with 0xECw8 {
-                instruction := #Cpx
-                mode := #Absolute
-            }
-            with 0xC0w8 {
-                instruction := #Cpy
-                mode := #Immediate
-            }
-            with 0xC4w8 {
-                instruction := #Cpy
-                mode := #ZeroPage
-            }
-            with 0xCCw8 {
-                instruction := #Cpy
-                mode := #Absolute
-            }
-            with 0x24w8 {
-                instruction := #Bit
-                mode := #ZeroPage
-            }
-            with 0x2Cw8 {
-                instruction := #Bit
-                mode := #Absolute
-            }
-            with 0x00w8 {
-                instruction := #Brk
-                mode := #Implied
-            }
-            with 0x40w8 {
-                instruction := #Rti
-                mode := #Implied
-            }
-            with 0x0Aw8 {
-                instruction := #Asl
-                mode := #Accumulator
-            }
-            with 0x06w8 {
-                instruction := #Asl
-                mode := #ZeroPage
-            }
-            with 0x16w8 {
-                instruction := #Asl
-                mode := #ZeroPageX
-            }
-            with 0x0Ew8 {
-                instruction := #Asl
-                mode := #Absolute
-            }
-            with 0x1Ew8 {
-                instruction := #Asl
-                mode := #AbsoluteX
-            }
-            with 0x4Aw8 {
-                instruction := #Lsr
-                mode := #Accumulator
-            }
-            with 0x46w8 {
-                instruction := #Lsr
-                mode := #ZeroPage
-            }
-            with 0x56w8 {
-                instruction := #Lsr
-                mode := #ZeroPageX
-            }
-            with 0x4Ew8 {
-                instruction := #Lsr
-                mode := #Absolute
-            }
-            with 0x5Ew8 {
-                instruction := #Lsr
-                mode := #AbsoluteX
-            }
-            with 0x2Aw8 {
-                instruction := #Rol
-                mode := #Accumulator
-            }
-            with 0x26w8 {
-                instruction := #Rol
-                mode := #ZeroPage
-            }
-            with 0x36w8 {
-                instruction := #Rol
-                mode := #ZeroPageX
-            }
-            with 0x2Ew8 {
-                instruction := #Rol
-                mode := #Absolute
-            }
-            with 0x3Ew8 {
-                instruction := #Rol
-                mode := #AbsoluteX
-            }
-            with 0x6Aw8 {
-                instruction := #Ror
-                mode := #Accumulator
-            }
-            with 0x66w8 {
-                instruction := #Ror
-                mode := #ZeroPage
-            }
-            with 0x76w8 {
-                instruction := #Ror
-                mode := #ZeroPageX
-            }
-            with 0x6Ew8 {
-                instruction := #Ror
-                mode := #Absolute
-            }
-            with 0x7Ew8 {
-                instruction := #Ror
-                mode := #AbsoluteX
-            }
-            with 0xE6w8 {
-                instruction := #Inc
-                mode := #ZeroPage
-            }
-            with 0xF6w8 {
-                instruction := #Inc
-                mode := #ZeroPageX
-            }
-            with 0xEEw8 {
-                instruction := #Inc
-                mode := #Absolute
-            }
-            with 0xFEw8 {
-                instruction := #Inc
-                mode := #AbsoluteX
-            }
-            with 0xC6w8 {
-                instruction := #Dec
-                mode := #ZeroPage
-            }
-            with 0xD6w8 {
-                instruction := #Dec
-                mode := #ZeroPageX
-            }
-            with 0xCEw8 {
-                instruction := #Dec
-                mode := #Absolute
-            }
-            with 0xDEw8 {
-                instruction := #Dec
-                mode := #AbsoluteX
-            }
-            with 0x48w8 {
-                instruction := #Pha
-                mode := #Implied
-            }
-            with 0x68w8 {
-                instruction := #Pla
-                mode := #Implied
-            }
-            with 0x08w8 {
-                instruction := #Php
-                mode := #Implied
-            }
-            with 0x28w8 {
-                instruction := #Plp
-                mode := #Implied
-            }
-            with 0x4Cw8 {
-                instruction := #Jmp
-                mode := #Absolute
-            }
-            with 0x6Cw8 {
-                instruction := #Jmp
-                mode := #Indirect
-            }
-            with 0x20w8 {
-                instruction := #Jsr
-                mode := #Absolute
-            }
-            with 0x60w8 {
-                instruction := #Rts
-                mode := #Implied
-            }
-            with 0xEAw8 {
-                instruction := #Nop
-                mode := #Implied
-            }
-            // Unknown opcodes act as one-cycle NOPs.
-            else {
-                instruction := #Nop
-                mode := #Implied
+    //> The instruction-select slice: opcode[7..5].
+    incoming decode_opcode : Word[8]
+
+    wire aaa : Word[3] {
+        it := decode_opcode[8..5]
+    }
+
+    //> The addressing-mode slice: opcode[4..2].
+    wire bbb : Word[3] {
+        it := decode_opcode[5..2]
+    }
+
+    //> The group slice: opcode[1..0].
+    wire cc : Word[2] {
+        it := decode_opcode[2..0]
+    }
+
+    // -- cc=01: the ALU group --
+    //
+    // ORA AND EOR ADC STA LDA CMP SBC x 8 modes. Perfectly regular:
+    // all 64 cells are valid opcodes.
+
+    wire cc01_instruction : types::Instruction {
+        it := if {
+            // $89: the one hole in the grid — STA has no immediate
+            // mode.
+            when aaa == 4w3 && bbb == 2w3 => #Nop
+            else => match aaa {
+                with 0w3 => #Ora
+                with 1w3 => #And
+                with 2w3 => #Eor
+                with 3w3 => #Adc
+                with 4w3 => #Sta
+                with 5w3 => #Lda
+                with 6w3 => #Cmp
+                else => #Sbc
+            }
+        }
+    }
+
+    wire cc01_mode : types::AddressingMode {
+        it := match bbb {
+            with 0w3 => #IndirectX
+            with 1w3 => #ZeroPage
+            with 2w3 => #Immediate
+            with 3w3 => #Absolute
+            with 4w3 => #IndirectY
+            with 5w3 => #ZeroPageX
+            with 6w3 => #AbsoluteY
+            else => #AbsoluteX
+        }
+    }
+
+    // -- cc=10: the shift/RMW group --
+    //
+    // ASL ROL LSR ROR STX LDX DEC INC. Regular grid over the
+    // zp/abs columns (with STX/LDX indexing by Y), plus three wedge
+    // columns: the xA single-byte ops in bb=2, LDX #imm in bb=0,
+    // TXS/TSX in bb=6. bb=4 is entirely illegal.
+
+    //> The cc=10 row table.
+    wire cc10_row : types::Instruction {
+        it := match aaa {
+            with 0w3 => #Asl
+            with 1w3 => #Rol
+            with 2w3 => #Lsr
+            with 3w3 => #Ror
+            with 4w3 => #Stx
+            with 5w3 => #Ldx
+            with 6w3 => #Dec
+            else => #Inc
+        }
+    }
+
+    wire cc10_instruction : types::Instruction {
+        it := match bbb {
+            with 1w3 => cc10_row
+            with 3w3 => cc10_row
+            with 5w3 => cc10_row
+            with 7w3 => if {
+                // $9E (STX abs,Y) does not exist.
+                when cc10_row == #Stx => #Nop
+                else => cc10_row
+            }
+            with 0w3 => if {
+                // Only LDX #imm ($A2) lives here.
+                when aaa == 5w3 => #Ldx
+                else => #Nop
+            }
+            with 2w3 => match aaa {
+                // The xA column: accumulator shifts in the shift rows;
+                // register transfers in the STX/LDX/DEC rows; $EA (and
+                // illegal $DA) NOP.
+                with 0w3 => #Asl
+                with 1w3 => #Rol
+                with 2w3 => #Lsr
+                with 3w3 => #Ror
+                with 4w3 => #Txa
+                with 5w3 => #Tax
+                with 6w3 => #Dex
+                else => #Nop
+            }
+            with 6w3 => if {
+                // TXS ($9A) and TSX ($BA) live here — STX and LDX
+                // rows respectively.
+                when aaa == 4w3 => #Txs
+                when aaa == 5w3 => #Tsx
+                else => #Nop
+            }
+            else => #Nop
+        }
+    }
+
+    wire cc10_mode : types::AddressingMode {
+        it := match bbb {
+            with 1w3 => #ZeroPage
+            with 3w3 => #Absolute
+            with 5w3 => if {
+                // The X register only pairs with a Y index.
+                when cc10_row == #Stx || cc10_row == #Ldx => #ZeroPageY
+                else => #ZeroPageX
+            }
+            with 7w3 => if {
+                when cc10_row == #Ldx => #AbsoluteY
+                // $9E decodes as Nop; normalized to Implied below.
+                else => #AbsoluteX
+            }
+            // $A2 is the only valid bb=0 cell; the Nop cells are
+            // normalized to Implied below.
+            with 0w3 => #Immediate
+            with 2w3 => if {
+                when aaa == 0w3 => #Accumulator
+                when aaa == 1w3 => #Accumulator
+                when aaa == 2w3 => #Accumulator
+                when aaa == 3w3 => #Accumulator
+                else => #Implied
+            }
+            with 6w3 => #Implied
+            // The bb=4 column is entirely illegal; normalized below.
+            else => #Implied
+        }
+    }
+
+    // -- cc=00: the control group --
+    //
+    // The irregular one. Structured by column (bbb); each column is
+    // its own small table over aaa.
+
+    wire cc00_instruction : types::Instruction {
+        it := match bbb {
+            with 0w3 => match aaa {
+                // BRK, JSR, RTI, RTS, and the immediate LDY/CPY/CPX.
+                with 0w3 => #Brk
+                with 1w3 => #Jsr
+                with 2w3 => #Rti
+                with 3w3 => #Rts
+                with 5w3 => #Ldy
+                with 6w3 => #Cpy
+                with 7w3 => #Cpx
+                else => #Nop
+            }
+            with 1w3 => match aaa {
+                // Zero page: BIT, STY, LDY, CPY, CPX.
+                with 1w3 => #Bit
+                with 4w3 => #Sty
+                with 5w3 => #Ldy
+                with 6w3 => #Cpy
+                with 7w3 => #Cpx
+                else => #Nop
+            }
+            with 2w3 => match aaa {
+                // The x8 stack/index column: PHP PLP PHA PLA DEY TAY
+                // INY INX — all eight cells valid.
+                with 0w3 => #Php
+                with 1w3 => #Plp
+                with 2w3 => #Pha
+                with 3w3 => #Pla
+                with 4w3 => #Dey
+                with 5w3 => #Tay
+                with 6w3 => #Iny
+                else => #Inx
+            }
+            with 3w3 => match aaa {
+                // Absolute: BIT, JMP, STY, LDY, CPY, CPX.
+                with 1w3 => #Bit
+                with 2w3 => #Jmp
+                with 3w3 => #Jmp
+                with 4w3 => #Sty
+                with 5w3 => #Ldy
+                with 6w3 => #Cpy
+                with 7w3 => #Cpx
+                else => #Nop
+            }
+            with 4w3 => match aaa {
+                // The branch column: fully regular. The condition is
+                // aaa itself: BPL BMI BVC BVS BCC BCS BNE BEQ.
+                with 0w3 => #Bpl
+                with 1w3 => #Bmi
+                with 2w3 => #Bvc
+                with 3w3 => #Bvs
+                with 4w3 => #Bcc
+                with 5w3 => #Bcs
+                with 6w3 => #Bne
+                else => #Beq
+            }
+            with 5w3 => match aaa {
+                // zp,X: STY and LDY only.
+                with 4w3 => #Sty
+                with 5w3 => #Ldy
+                else => #Nop
+            }
+            with 6w3 => match aaa {
+                // The x8 flag column: CLC SEC CLI SEI TYA CLV CLD SED
+                // — all eight cells valid.
+                with 0w3 => #Clc
+                with 1w3 => #Sec
+                with 2w3 => #Cli
+                with 3w3 => #Sei
+                with 4w3 => #Tya
+                with 5w3 => #Clv
+                with 6w3 => #Cld
+                else => #Sed
+            }
+            else => match aaa {
+                // abs,X: LDY ($BC) only; the rest of the column
+                // (including all of bb=4) is illegal.
+                with 5w3 => #Ldy
+                else => #Nop
+            }
+        }
+    }
+
+    wire cc00_mode : types::AddressingMode {
+        it := match bbb {
+            with 0w3 => match aaa {
+                // JSR is the one cc=00 control op with a real
+                // absolute operand.
+                with 1w3 => #Absolute
+                with 5w3 => #Immediate
+                with 6w3 => #Immediate
+                with 7w3 => #Immediate
+                else => #Implied
+            }
+            with 1w3 => #ZeroPage
+            with 2w3 => #Implied
+            with 3w3 => if {
+                // $6C: the one JMP variant is indirect.
+                when aaa == 3w3 => #Indirect
+                else => #Absolute
+            }
+            with 4w3 => #Relative
+            with 5w3 => #ZeroPageX
+            with 6w3 => #Implied
+            else => #AbsoluteX
+        }
+    }
+
+    // -- Group select --
+
+    wire decoded_instruction : types::Instruction {
+        it := match cc {
+            with 0x1w2 => cc01_instruction
+            with 0x2w2 => cc10_instruction
+            else => if {
+                when cc == 0w2 => cc00_instruction
+                // cc=11 is the illegal group on the NMOS 6502.
+                else => #Nop
+            }
+        }
+    }
+
+    // Illegal cells decode to #Nop in whatever mode their column
+    // carries; normalize them to #Implied so they act as plain
+    // one-cycle NOPs, as the old flat table did.
+    wire decoded_mode : types::AddressingMode {
+        it := if {
+            when decoded_instruction == #Nop => #Implied
+            else => match cc {
+                with 0x1w2 => cc01_mode
+                with 0x2w2 => cc10_mode
+                else => cc00_mode
             }
         }
     }
